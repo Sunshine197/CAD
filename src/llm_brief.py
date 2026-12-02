@@ -67,10 +67,13 @@ BRIEF_GENERATION_OPTIONS = {
 }
 BRIEF_THINK = False
 _REPORT_USER_INSTRUCTION = (
-    "Generate an original, natural-language report using the five ordered "
-    "sections specified in the system instruction. The following JSON contains "
-    "Python-validated classifier output; its supplied values and flags are "
-    "authoritative. No image is provided to you."
+    "Generate an original, natural-language five-section report using only the "
+    "authoritative JSON below. Treat `python_calculated_facts` as authoritative "
+    "for all scores, rankings, gaps, `score_separation`, uncertainty flags, and "
+    "inconsistencies. Keep all scores as exact decimals (no percentages), use "
+    "only supplied gaps, avoid probability/likelihood/confidence wording outside "
+    "the Limitations disclaimer, and report active uncertainty or label-score "
+    "conflicts only when indicated. No image is provided to you."
 )
 
 # ---------------------------------------------------------------------------
@@ -597,6 +600,7 @@ def generate_brief_explanation(
         "score_gaps": factual_summary["score_gaps"],
         "top_two_score_gap": factual_summary["top_two_score_gap"],
         "score_range": factual_summary["score_range"],
+        "score_separation": factual_summary["score_separation"],
         "uncertainty_flags": {
             "close_scores": factual_summary["close_scores"],
             "near_even_distribution": factual_summary["near_even_distribution"],

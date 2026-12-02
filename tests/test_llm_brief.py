@@ -594,7 +594,7 @@ class BriefExplanationTests(unittest.TestCase):
         ) as request:
             result = generate_brief_explanation(value)
 
-        payload = request.call_args.args[2]
+        payload = request.call_args_list[0].args[2]
         self.assertEqual(payload["messages"][0], {
             "role": "system",
             "content": MEDGEMMA_SYSTEM_PROMPT,
@@ -1604,7 +1604,7 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         ) as request:
             result = generate_brief_explanation(classifier_input(), num_predict=1536)
 
-        payload = request.call_args.args[2]
+        payload = request.call_args_list[0].args[2]
         self.assertEqual(payload["options"]["num_predict"], 1536)
         self.assertEqual(result["metadata"]["generation_options"]["num_predict"], 1536)
 
@@ -1652,6 +1652,91 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         self.assertTrue(att2["thought_trace_stripped"])
         self.assertEqual(att2["raw_response_text"], r2["message"]["content"])
         self.assertEqual(att2["response_text"], valid_report())
+
+
+class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
+    def _capture_user_json(self, clf_input, source_cad=None):
+        response = {
+            "model": "medgemma1.5:4b",
+            "message": {"content": valid_report()},
+            "done_reason": "stop",
+            "prompt_eval_count": 900,
+            "eval_count": 200,
+        }
+        with patch(
+            "src.llm_brief.get_model_details",
+            return_value={"model": "medgemma1.5:4b", "digest": "d-p2"},
+        ), patch(
+            "src.llm_brief._request_json", return_value=(response, 0.1)
+        ) as request:
+            generate_brief_explanation(clf_input, source_cad_input=source_cad)
+
+        payload = request.call_args_list[0].args[2]
+        user_content = payload["messages"][1]["content"]
+        _, json_block = user_content.split("\n\n", 1)
+        return json.loads(json_block), payload
+
+    def test_prompt_version_and_instructions_updated_to_v2(self):
+        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-ophthalmic-report-v2")
+        _, payload = self._capture_user_json(classifier_input())
+        system_prompt = payload["messages"][0]["content"]
+        user_prompt = payload["messages"][1]["content"]
+        self.assertIn("score_separation", system_prompt)
+        self.assertIn("python_calculated_facts", system_prompt)
+        self.assertIn("Never convert decimal scores into percentages", system_prompt)
+        self.assertIn("CAD Result:", system_prompt)
+        self.assertIn("Limitations:", system_prompt)
+        self.assertIn("score_separation", user_prompt)
+
+    def test_score_separation_values_in_structured_output(self):
+        cases = [
+            (
+                "close",
+                {
+                    "predicted_class": "normal",
+                    "scores": {"cataract": 0.08, "glaucoma": 0.45, "normal": 0.47},
+                    "class_order": ["cataract", "glaucoma", "normal"],
+                },
+            ),
+            (
+                "moderate",
+                {
+                    "predicted_class": "glaucoma",
+                    "scores": {"cataract": 0.04, "glaucoma": 0.62, "normal": 0.34},
+                    "class_order": ["cataract", "glaucoma", "normal"],
+                },
+            ),
+            (
+                "clear",
+                {
+                    "predicted_class": "normal",
+                    "scores": {"cataract": 0.05, "glaucoma": 0.10, "normal": 0.85},
+                    "class_order": ["cataract", "glaucoma", "normal"],
+                },
+            ),
+        ]
+        for expected_separation, clf in cases:
+            with self.subTest(score_separation=expected_separation):
+                parsed, _ = self._capture_user_json(clf)
+                self.assertEqual(parsed["score_separation"], expected_separation)
+
+    def test_score_separation_included_in_python_calculated_facts(self):
+        clf = {
+            "predicted_class": "glaucoma",
+            "scores": {"cataract": 0.04, "glaucoma": 0.62, "normal": 0.34},
+            "class_order": ["cataract", "glaucoma", "normal"],
+            "uncertainty_flag": False,
+        }
+        source_cad = {
+            "predicted_class": "Glaucoma",
+            "scores": {"Cataract": 0.04, "Glaucoma": 0.62, "Normal": 0.34},
+            "uncertainty_flag": False,
+        }
+        parsed, _ = self._capture_user_json(clf, source_cad=source_cad)
+        self.assertIn("python_calculated_facts", parsed)
+        self.assertEqual(
+            parsed["python_calculated_facts"]["score_separation"], "moderate"
+        )
 
 
 if __name__ == "__main__":

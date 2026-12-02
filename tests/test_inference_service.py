@@ -155,7 +155,7 @@ class InferenceServiceTests(unittest.TestCase):
     def test_valid_llm_response_is_returned_after_validation(self):
         generated = {
             "model_response_text": VALID_EXPLANATION,
-            "prompt_version": "medgemma-ophthalmic-report-v1",
+            "prompt_version": "medgemma-ophthalmic-report-v2",
             "metadata": {
                 "model": "medgemma1.5:4b",
                 "model_digest": "test-digest",
