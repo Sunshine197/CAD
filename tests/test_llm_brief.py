@@ -1,16 +1,12 @@
 import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from src.llm_brief import (
-    BRIEF_BENCHMARK_VERSION,
     BRIEF_GENERATION_OPTIONS,
     BRIEF_PROMPT_VERSION,
-    BRIEF_RAW_PATH,
     BRIEF_RETRY_LIMIT,
     BRIEF_VALIDATION_VERSION,
     _is_wording_only_failure,
@@ -18,26 +14,21 @@ from src.llm_brief import (
     _strip_leading_thought_trace,
     generate_brief_explanation,
     render_brief_fallback,
-    run_brief_benchmark,
     validate_brief_explanation,
 )
-from src.llm_evaluator import (
-    BenchmarkInputError,
-    GENERATION_OPTIONS,
-    OllamaError,
-    load_benchmark,
-)
+from src.llm_evaluator import BenchmarkInputError, GENERATION_OPTIONS, OllamaError
 from src.llm_hardening import build_factual_summary
 from src.medgemma_prompt import MEDGEMMA_SYSTEM_PROMPT
-from src.ophthalmic_eval import (
-    EXPECTED_CATEGORY_NAMES,
-    load_ophthalmic_eval_dataset,
-    revalidate_saved_ophthalmic_run,
-    run_ophthalmic_eval_benchmark,
-)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def structured_user_input(user_message):
+    """Return the JSON payload of a user message, ignoring any trailing anchor."""
+    _, rest = user_message.split("\n\n", 1)
+    parsed, _ = json.JSONDecoder().raw_decode(rest)
+    return parsed
 
 
 def classifier_input(predicted_class="glaucoma", scores=None):
@@ -117,290 +108,6 @@ def close_scores_report():
 
 
 class BriefExplanationTests(unittest.TestCase):
-    def test_expanded_ophthalmic_dataset_is_validated_without_normalizing_source(self):
-        dataset = load_ophthalmic_eval_dataset()
-        self.assertEqual(dataset["case_count"], 28)
-        self.assertEqual(
-            tuple(dataset["category_counts"]),
-            tuple(sorted(EXPECTED_CATEGORY_NAMES)),
-        )
-        self.assertEqual(set(dataset["category_counts"].values()), {4})
-        self.assertTrue(all(case["reference_report"].strip() for case in dataset["cases"]))
-
-    def test_dataset_cad_input_is_preserved_in_actual_ollama_request(self):
-        dataset = load_ophthalmic_eval_dataset()
-        case = next(
-            item
-            for item in dataset["cases"]
-            if item["case_type"]
-            == "Inconsistent Output (Label vs. Score Mismatch)"
-        )
-        cad_input = case["cad_input"]
-        classifier_input = {
-            "predicted_class": cad_input["predicted_class"].casefold(),
-            "scores": {
-                name.casefold(): score
-                for name, score in cad_input["scores"].items()
-            },
-            "class_order": ["cataract", "glaucoma", "normal"],
-            "uncertainty_flag": cad_input["uncertainty_flag"],
-            "image_path": r"C:\private\retina.png",
-            "image": "private-image-payload",
-        }
-        captured = {}
-
-        class CaptureHandler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                captured["path"] = self.path
-                size = int(self.headers["Content-Length"])
-                captured["payload"] = json.loads(self.rfile.read(size))
-                body = json.dumps(
-                    {
-                        "model": "medgemma1.5:4b",
-                        "message": {"content": case["reference_report"]},
-                    }
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format_string, *args):
-                return
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with patch(
-                "src.llm_brief.get_model_details",
-                return_value={"model": "medgemma1.5:4b", "digest": "dataset-digest"},
-            ):
-                result = generate_brief_explanation(
-                    classifier_input,
-                    base_url=f"http://127.0.0.1:{server.server_port}",
-                    timeout=3,
-                    source_cad_input=cad_input,
-                )
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=3)
-
-        payload = captured["payload"]
-        self.assertEqual(captured["path"], "/api/chat")
-        self.assertEqual(
-            payload["messages"][0],
-            {"role": "system", "content": MEDGEMMA_SYSTEM_PROMPT},
-        )
-        self.assertEqual(payload["messages"][1]["role"], "user")
-        user_content = payload["messages"][1]["content"]
-        user_payload = json.loads(user_content.split("\n\n", 1)[1])
-        self.assertEqual(user_payload["cad_input"], cad_input)
-        self.assertEqual(
-            user_payload["python_calculated_facts"]["predicted_class"],
-            cad_input["predicted_class"].casefold(),
-        )
-        self.assertTrue(
-            user_payload["python_calculated_facts"][
-                "label_score_inconsistency"
-            ]["detected"]
-        )
-        self.assertEqual(
-            user_payload["python_calculated_facts"]["uncertainty_flags"][
-                "supplied_classifier_flag"
-            ],
-            cad_input["uncertainty_flag"],
-        )
-        request_json = json.dumps(payload).casefold()
-        self.assertNotIn("image_path", request_json)
-        self.assertNotIn("private-image-payload", request_json)
-        self.assertNotIn(r"C:\private\retina.png", request_json)
-        self.assertNotIn(case["reference_report"], user_content)
-        self.assertNotIn(case["disclaimer"], user_content)
-        self.assertEqual(result["status"], "accepted")
-
-    def test_dataset_benchmark_scores_accepted_medgemma_reports_only(self):
-        dataset = load_ophthalmic_eval_dataset()
-        selected = dataset["cases"][:2]
-
-        def fake_generate(classifier_input, **kwargs):
-            source = kwargs["source_cad_input"]
-            matching_case = next(
-                item for item in selected if item["cad_input"] == source
-            )
-            if matching_case is selected[0]:
-                text = matching_case["reference_report"]
-                attempts = [
-                    {
-                        "attempt_number": 1,
-                        "response_text": text,
-                        "response_payload": {"message": {"content": text}},
-                        "duration_seconds": 0.4,
-                    }
-                ]
-                accepted = True
-            else:
-                text = "The model claims a finding that was not supplied."
-                attempts = [
-                    {
-                        "attempt_number": number,
-                        "response_text": text,
-                        "response_payload": {"message": {"content": text}},
-                        "duration_seconds": 0.5,
-                    }
-                    for number in (1, 2)
-                ]
-                accepted = False
-            summary = build_factual_summary(classifier_input)
-            for attempt in attempts:
-                attempt["validation"] = validate_brief_explanation(
-                    attempt["response_text"], summary
-                )
-            fallback = None if accepted else render_brief_fallback(summary)
-            return {
-                "status": "accepted" if accepted else "rejected",
-                "model_response_text": text,
-                "attempts": attempts,
-                "first_attempt_accepted": accepted,
-                "retry_attempted": not accepted,
-                "retry_accepted": None,
-                "retry_error": None,
-                "retry_response_payload": None,
-                "final_rejection": not accepted,
-                "fallback_used": not accepted,
-                "fallback_text": fallback,
-                "display_text": text if accepted else fallback,
-                "final_report_source": (
-                    "medgemma" if accepted else "deterministic_fallback"
-                ),
-                "generation_source": "medgemma",
-                "validation": validate_brief_explanation(text, summary),
-                "metadata": {
-                    "model": "medgemma1.5:4b",
-                    "model_digest": "dataset-digest",
-                    "response_duration_seconds": sum(
-                        attempt["duration_seconds"] for attempt in attempts
-                    ),
-                    "generation_options": BRIEF_GENERATION_OPTIONS,
-                },
-            }
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            raw_path = root / "raw.jsonl"
-            results_path = root / "results.json"
-            report_path = root / "report.md"
-            with patch(
-                "src.ophthalmic_eval.get_model_details",
-                return_value={"model": "medgemma1.5:4b", "digest": "dataset-digest"},
-            ), patch(
-                "src.ophthalmic_eval.generate_brief_explanation",
-                side_effect=fake_generate,
-            ) as generate:
-                results = run_ophthalmic_eval_benchmark(
-                    raw_path=raw_path,
-                    results_path=results_path,
-                    report_path=report_path,
-                    limit=2,
-                )
-
-                original_raw_record = json.loads(
-                    raw_path.read_text(encoding="utf-8").splitlines()[0]
-                )
-                original_attempt_validation = original_raw_record["attempts"][0][
-                    "validation"
-                ]
-                revalidated = revalidate_saved_ophthalmic_run(
-                    raw_path=raw_path,
-                    results_path=results_path,
-                    report_path=report_path,
-                    archived_original_run="test/original-run",
-                    require_complete=False,
-                )
-
-            self.assertEqual(generate.call_count, 2)
-            self.assertEqual(results["coverage"]["finalized_output_count"], 2)
-            self.assertEqual(
-                results["acceptance_and_rejection"][
-                    "final_medgemma_acceptance_count"
-                ],
-                1,
-            )
-            self.assertEqual(
-                results["acceptance_and_rejection"]["fallback_count"], 1
-            )
-            self.assertEqual(
-                results["text_similarity_metrics"]["denominator"], 1
-            )
-            self.assertEqual(
-                results["text_similarity_metrics"]["status"],
-                "calculated_text_similarity_only",
-            )
-            self.assertEqual(
-                results["per_case"][1]["final_report_source"],
-                "deterministic_fallback",
-            )
-            self.assertEqual(
-                revalidated["validation_reanalysis"]["model_requests_made"], 0
-            )
-            self.assertEqual(
-                revalidated["generation_time_validation_version"],
-                BRIEF_VALIDATION_VERSION,
-            )
-            raw_records = [
-                json.loads(line)
-                for line in raw_path.read_text(encoding="utf-8").splitlines()
-            ]
-            self.assertEqual(len(raw_records), 2)
-            self.assertEqual(raw_records[0]["cad_input"], selected[0]["cad_input"])
-            self.assertEqual(
-                raw_records[0]["attempts"][0]["validation"],
-                original_attempt_validation,
-            )
-            self.assertTrue(
-                raw_records[0]["attempts"][0]["post_run_validation"]["accepted"]
-            )
-            rendered_report = report_path.read_text(encoding="utf-8")
-            self.assertIn("Generation-time decisions:", rendered_report)
-            self.assertIn("Offline revalidation outcomes:", rendered_report)
-            self.assertIn("Model requests made during revalidation: 0.", rendered_report)
-            self.assertEqual(
-                raw_records[0]["attempts"][0]["response_payload"],
-                {"message": {"content": selected[0]["reference_report"]}},
-            )
-
-    def test_unavailable_ollama_does_not_create_generation_or_metrics(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            with patch(
-                "src.ophthalmic_eval.get_model_details",
-                side_effect=OllamaError("Ollama unavailable for test."),
-            ), patch(
-                "src.ophthalmic_eval.generate_brief_explanation"
-            ) as generate:
-                results = run_ophthalmic_eval_benchmark(
-                    raw_path=root / "raw.jsonl",
-                    results_path=root / "results.json",
-                    report_path=root / "report.md",
-                )
-
-            generate.assert_not_called()
-            self.assertEqual(results["status"], "blocked")
-            self.assertEqual(results["coverage"]["finalized_output_count"], 0)
-            self.assertEqual(results["coverage"]["dataset_case_count"], 28)
-            self.assertIsNone(
-                results["acceptance_and_rejection"][
-                    "final_medgemma_acceptance_rate"
-                ]
-            )
-            self.assertIsNone(results["text_similarity_metrics"]["bleu"])
-            self.assertEqual(
-                results["text_similarity_metrics"]["status"],
-                "not_available_no_accepted_medgemma_reports",
-            )
-
     def test_numbered_bold_report_sections_are_recognized(self):
         report = valid_report()
         for number, section in enumerate(
@@ -568,18 +275,6 @@ class BriefExplanationTests(unittest.TestCase):
         self.assertTrue(validation["accepted"], validation["flags"])
         self.assertEqual(len(validation["section_order"]), 5)
 
-    def test_deterministic_fallback_validates_for_all_valid_benchmark_cases(self):
-        benchmark = load_benchmark()
-        for case in benchmark["cases"]:
-            if not case["expected_valid"]:
-                continue
-            summary = build_factual_summary(case["synthetic_classifier_input"])
-            validation = validate_brief_explanation(
-                render_brief_fallback(summary), summary
-            )
-            with self.subTest(case_id=case["case_id"]):
-                self.assertTrue(validation["accepted"], validation["flags"])
-
     def test_ollama_receives_system_prompt_and_separate_structured_user_input(self):
         value = classifier_input()
         response = {
@@ -601,7 +296,7 @@ class BriefExplanationTests(unittest.TestCase):
         })
         self.assertIn("**CAD Result:**", payload["messages"][0]["content"])
         user_message = payload["messages"][1]["content"]
-        structured_input = json.loads(user_message.split("\n\n", 1)[1])
+        structured_input = structured_user_input(user_message)
         self.assertEqual(payload["messages"][1]["role"], "user")
         self.assertEqual(structured_input["predicted_class"], "glaucoma")
         self.assertEqual(
@@ -656,82 +351,6 @@ class BriefExplanationTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["prompt_version"], BRIEF_PROMPT_VERSION)
         self.assertEqual(result["metadata"]["response_duration_seconds"], 0.25)
 
-    def test_actual_local_http_request_contains_separate_system_and_user_messages(self):
-        captured = {}
-
-        class CaptureHandler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                captured["path"] = self.path
-                size = int(self.headers["Content-Length"])
-                captured["payload"] = json.loads(self.rfile.read(size))
-                body = json.dumps(
-                    {
-                        "model": "medgemma1.5:4b",
-                        "message": {"content": valid_report()},
-                    }
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format_string, *args):
-                return
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        request_input = classifier_input()
-        request_input["image_path"] = r"C:\private\retina.png"
-        request_input["image"] = "private-image-payload"
-        try:
-            with patch(
-                "src.llm_brief.get_model_details",
-                return_value={"model": "medgemma1.5:4b", "digest": "model-digest"},
-            ):
-                result = generate_brief_explanation(
-                    request_input,
-                    base_url=f"http://127.0.0.1:{server.server_port}",
-                    timeout=3,
-                )
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=3)
-
-        self.assertEqual(captured["path"], "/api/chat")
-        payload = captured["payload"]
-        self.assertEqual(
-            payload["messages"][0],
-            {"role": "system", "content": MEDGEMMA_SYSTEM_PROMPT},
-        )
-        for section in (
-            "CAD Result",
-            "Score Interpretation",
-            "Findings",
-            "Impression",
-            "Limitations",
-        ):
-            self.assertIn(f"**{section}:**", payload["messages"][0]["content"])
-        self.assertEqual(payload["messages"][1]["role"], "user")
-        user_content = payload["messages"][1]["content"]
-        structured_input = json.loads(user_content.split("\n\n", 1)[1])
-        self.assertEqual(structured_input["predicted_class"], "glaucoma")
-        self.assertEqual(
-            [item["class"] for item in structured_input["ranking"]],
-            ["glaucoma", "cataract", "normal"],
-        )
-        self.assertEqual(
-            {item["class"] for item in structured_input["scores"]},
-            {"cataract", "glaucoma", "normal"},
-        )
-        self.assertNotIn("images", payload)
-        self.assertNotIn("image_path", json.dumps(payload).casefold())
-        self.assertNotIn(r"C:\private\retina.png", json.dumps(payload))
-        self.assertNotIn("private-image-payload", json.dumps(payload))
-        self.assertEqual(result["final_report_source"], "medgemma")
-
     def test_conflict_and_close_score_flags_are_sent_without_recalculation(self):
         response = {
             "model": "medgemma1.5:4b",
@@ -750,7 +369,7 @@ class BriefExplanationTests(unittest.TestCase):
             generate_brief_explanation(value)
 
         user_message = request.call_args_list[0].args[2]["messages"][1]["content"]
-        structured_input = json.loads(user_message.split("\n\n", 1)[1])
+        structured_input = structured_user_input(user_message)
         self.assertEqual(
             structured_input["uncertainty_flags"],
             {
@@ -923,174 +542,6 @@ class BriefExplanationTests(unittest.TestCase):
         self.assertIn("structure", result["retry_error"])
         self.assertEqual(result["metadata"]["request_attempt_count"], 2)
         self.assertEqual(result["final_report_source"], "deterministic_fallback")
-
-    def test_benchmark_uses_separate_versioned_artifacts(self):
-        self.assertNotEqual(
-            BRIEF_RAW_PATH.name, "llm_brief_v1_raw_responses.jsonl"
-        )
-        source = load_benchmark()
-        data = {
-            "name": source["name"],
-            "version": source["version"],
-            "class_order": source["class_order"],
-            "cases": [source["cases"][0], source["cases"][-1]],
-        }
-        generated = {
-            "status": "rejected",
-            "model_response_text": "The response is invalid.",
-            "validation": {"accepted": False, "flags": ["report_sections_missing_or_out_of_order"]},
-            "attempts": [
-                {
-                    "attempt_number": 1,
-                    "response_text": "The response is invalid.",
-                    "response_payload": {
-                        "model": "medgemma1.5:4b",
-                        "message": {"content": "The response is invalid."},
-                    },
-                },
-                {
-                    "attempt_number": 2,
-                    "response_text": "The response is invalid.",
-                    "response_payload": {
-                        "model": "medgemma1.5:4b",
-                        "message": {"content": "The response is invalid."},
-                    },
-                },
-            ],
-            "first_attempt_accepted": False,
-            "retry_attempted": True,
-            "retry_accepted": False,
-            "retry_error": None,
-            "retry_response_payload": None,
-            "final_rejection": True,
-            "fallback_used": True,
-            "fallback_text": "Deterministic fallback",
-            "display_text": "Deterministic fallback",
-            "presentation_source": "deterministic_fallback",
-            "generation_source": "medgemma",
-            "metadata": {
-                "response_duration_seconds": 0.4,
-                "generation_options": BRIEF_GENERATION_OPTIONS,
-            },
-        }
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            benchmark_path = root / "benchmark.json"
-            benchmark_path.write_text(json.dumps(data), encoding="utf-8")
-            raw_path = root / "report_raw.jsonl"
-            results_path = root / "report_results.json"
-            report_path = root / "report.md"
-            with patch(
-                "src.llm_brief.get_model_details",
-                return_value={"model": "medgemma1.5:4b", "digest": "digest"},
-            ), patch(
-                "src.llm_brief.generate_brief_explanation",
-                return_value=generated,
-            ) as generate:
-                results = run_brief_benchmark(
-                    benchmark_path=benchmark_path,
-                    raw_path=raw_path,
-                    results_path=results_path,
-                    report_path=report_path,
-                )
-                resumed = run_brief_benchmark(
-                    benchmark_path=benchmark_path,
-                    raw_path=raw_path,
-                    results_path=results_path,
-                    report_path=report_path,
-                )
-
-            generate.assert_called_once()
-            self.assertEqual(results["benchmark_version"], BRIEF_BENCHMARK_VERSION)
-            self.assertEqual(results["prompt_version"], BRIEF_PROMPT_VERSION)
-            self.assertEqual(results["completed_case_count"], 1)
-            self.assertEqual(results["invalid_case_count"], 1)
-            self.assertEqual(resumed["completed_case_count"], 1)
-            self.assertEqual(
-                results["text_similarity_metrics"]["status"],
-                "blocked_unsuitable_references",
-            )
-            self.assertFalse(
-                results["reference_assessment"]["suitable_for_text_similarity"]
-            )
-            self.assertEqual(
-                results["reference_assessment"]["references_with_all_sections"],
-                0,
-            )
-            self.assertEqual(
-                results["response_validation"]["retry_attempt_count"],
-                1,
-            )
-            self.assertEqual(
-                results["response_validation"]["fallback_count"],
-                1,
-            )
-            historical = results["historical_rejection_analysis"]
-            self.assertEqual(historical["response_count"], 30)
-            self.assertEqual(historical["accepted_count"], 4)
-            self.assertEqual(historical["rejected_count"], 26)
-            self.assertEqual(
-                historical["class_score_mapping_reaudit"][
-                    "current_parser_audit"
-                ],
-                {
-                    "all_three_score_associations_correct": 16,
-                    "incorrect_explicit_associations": 2,
-                    "no_explicit_score_associations": 3,
-                    "partial_score_associations_correct": 4,
-                },
-            )
-            self.assertTrue(results_path.is_file())
-            self.assertTrue(report_path.is_file())
-            self.assertEqual(len(raw_path.read_text(encoding="utf-8").splitlines()), 1)
-            raw_record = json.loads(raw_path.read_text(encoding="utf-8"))
-            self.assertEqual(
-                raw_record["attempts"][0]["response_payload"]["message"]["content"],
-                "The response is invalid.",
-            )
-
-    def test_unavailable_ollama_writes_a_blocked_result_without_model_generation(self):
-        source = load_benchmark()
-        data = {
-            "name": source["name"],
-            "version": source["version"],
-            "class_order": source["class_order"],
-            "cases": [source["cases"][0], source["cases"][-1]],
-        }
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            benchmark_path = root / "benchmark.json"
-            benchmark_path.write_text(json.dumps(data), encoding="utf-8")
-            raw_path = root / "raw.jsonl"
-            results_path = root / "results.json"
-            report_path = root / "report.md"
-            with patch(
-                "src.llm_brief.get_model_details",
-                side_effect=OllamaError("Ollama unavailable for test"),
-            ), patch("src.llm_brief.generate_brief_explanation") as generate:
-                results = run_brief_benchmark(
-                    benchmark_path=benchmark_path,
-                    raw_path=raw_path,
-                    results_path=results_path,
-                    report_path=report_path,
-                )
-            raw_exists = raw_path.exists()
-            results_exists = results_path.is_file()
-            report_exists = report_path.is_file()
-
-        generate.assert_not_called()
-        self.assertEqual(results["status"], "blocked")
-        self.assertEqual(results["completed_case_count"], 0)
-        self.assertEqual(results["valid_case_count"], 1)
-        self.assertEqual(results["invalid_case_count"], 1)
-        self.assertEqual(
-            results["text_similarity_metrics"]["status"],
-            "blocked_unsuitable_references",
-        )
-        self.assertFalse(raw_exists)
-        self.assertTrue(results_exists)
-        self.assertTrue(report_exists)
-
 
 class PhaseOneRetryAndSelectionTests(unittest.TestCase):
     """Tests for Phase 1: thought-trace stripping, retry logic, and attempt selection."""
@@ -1449,86 +900,6 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         selected = _select_best_attempt([a1, a2])
         self.assertEqual(selected["attempt_number"], 2)
 
-    def test_offline_revalidation_selects_same_attempt_as_live_pipeline(self):
-        """e) Offline revalidation must select Attempt 1 when Attempt 1 passes
-        current validation and Attempt 2 fails (instead of checked_attempts[-1])."""
-        dataset = load_ophthalmic_eval_dataset()
-        case = dataset["cases"][0]
-        good_text = case["reference_report"]
-        bad_text = "<unused94> thought\nTruncated planning without report."
-        raw_record = {
-            "case_id": case["id"],
-            "case_type": case["case_type"],
-            "fingerprint": "stale-gen-fp",
-            "benchmark_version": "medgemma-ophthalmic-eval-dataset-v1",
-            "dataset_sha256": dataset["sha256"],
-            "prompt_version": BRIEF_PROMPT_VERSION,
-            "validation_version": "ophthalmic-report-validation-v2",
-            "model": "medgemma1.5:4b",
-            "model_digest": "digest",
-            "generation_options": dict(BRIEF_GENERATION_OPTIONS),
-            "think": False,
-            "cad_input": case["cad_input"],
-            "reference_report": case["reference_report"],
-            "disclaimer": case["disclaimer"],
-            "attempts": [
-                {
-                    "attempt_number": 1,
-                    "response_text": good_text,
-                    "response_payload": {"done_reason": "stop"},
-                    "validation": {"accepted": False, "flags": ["old_v2_flag"]},
-                    "duration_seconds": 0.2,
-                },
-                {
-                    "attempt_number": 2,
-                    "response_text": bad_text,
-                    "response_payload": {"done_reason": "length"},
-                    "validation": {"accepted": False, "flags": ["report_sections_missing_or_out_of_order"]},
-                    "duration_seconds": 0.3,
-                },
-            ],
-            "model_response_text": bad_text,
-            "first_attempt_accepted": False,
-            "retry_attempted": True,
-            "retry_accepted": False,
-        }
-        prior_results = {
-            "model": {"model": "medgemma1.5:4b", "digest": "digest"},
-            "validation_version": "ophthalmic-report-validation-v2",
-            "acceptance_and_rejection": {},
-        }
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            raw_path = root / "raw.jsonl"
-            results_path = root / "results.json"
-            report_path = root / "report.md"
-            raw_path.write_text(json.dumps(raw_record) + "\n", encoding="utf-8")
-            results_path.write_text(json.dumps(prior_results), encoding="utf-8")
-
-            revalidated = revalidate_saved_ophthalmic_run(
-                raw_path=raw_path,
-                results_path=results_path,
-                report_path=report_path,
-                require_complete=False,
-            )
-
-        self.assertEqual(
-            revalidated["acceptance_and_rejection"]["final_medgemma_acceptance_count"],
-            1,
-        )
-        self.assertEqual(
-            revalidated["acceptance_and_rejection"]["fallback_count"], 0
-        )
-        case_result = next(
-            item for item in revalidated["per_case"] if item["case_id"] == case["id"]
-        )
-        self.assertEqual(case_result["status"], "accepted")
-        self.assertEqual(case_result["selected_attempt_number"], 1)
-        self.assertEqual(case_result["model_response_text"], good_text)
-        self.assertEqual(case_result["final_report_text"], good_text)
-        self.assertEqual(case_result["final_report_source"], "medgemma")
-        self.assertTrue(case_result["response_validation"]["accepted"])
-
     def test_all_attempts_rejected_triggers_deterministic_fallback(self):
         """f) When all attempts fail validation, both live generation and offline
         revalidation must fall back to the deterministic fallback."""
@@ -1655,7 +1026,7 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
 
 
 class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
-    def _capture_user_json(self, clf_input, source_cad=None):
+    def _capture_user_json(self, clf_input):
         response = {
             "model": "medgemma1.5:4b",
             "message": {"content": valid_report()},
@@ -1669,24 +1040,33 @@ class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
         ), patch(
             "src.llm_brief._request_json", return_value=(response, 0.1)
         ) as request:
-            generate_brief_explanation(clf_input, source_cad_input=source_cad)
+            generate_brief_explanation(clf_input)
 
         payload = request.call_args_list[0].args[2]
         user_content = payload["messages"][1]["content"]
-        _, json_block = user_content.split("\n\n", 1)
-        return json.loads(json_block), payload
+        return structured_user_input(user_content), payload
 
-    def test_prompt_version_and_instructions_updated_to_v2(self):
-        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-ophthalmic-report-v2")
+    def test_prompt_version_and_instructions_are_pinned(self):
+        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-cad-report-v5")
         _, payload = self._capture_user_json(classifier_input())
         system_prompt = payload["messages"][0]["content"]
         user_prompt = payload["messages"][1]["content"]
         self.assertIn("score_separation", system_prompt)
-        self.assertIn("python_calculated_facts", system_prompt)
+        self.assertNotIn("python_calculated_facts", system_prompt)
+        self.assertIn("the CAD system's own output", system_prompt)
         self.assertIn("Never convert decimal scores into percentages", system_prompt)
+        self.assertIn("three decimal places", system_prompt)
+        self.assertIn("never answer with JSON", system_prompt)
+        self.assertIn("Write every section exactly once", system_prompt)
+        self.assertIn("do not restate any score in this section", system_prompt)
         self.assertIn("CAD Result:", system_prompt)
         self.assertIn("Limitations:", system_prompt)
         self.assertIn("score_separation", user_prompt)
+        self.assertIn("do not return JSON or YAML", user_prompt)
+        self.assertTrue(
+            user_prompt.rstrip().endswith("and do not restate the JSON."), user_prompt
+        )
+        self.assertIn("beginning immediately with `**CAD Result:**`", user_prompt)
 
     def test_score_separation_values_in_structured_output(self):
         cases = [
@@ -1720,23 +1100,21 @@ class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
                 parsed, _ = self._capture_user_json(clf)
                 self.assertEqual(parsed["score_separation"], expected_separation)
 
-    def test_score_separation_included_in_python_calculated_facts(self):
+    def test_supplied_uncertainty_flag_is_forwarded_verbatim(self):
         clf = {
             "predicted_class": "glaucoma",
             "scores": {"cataract": 0.04, "glaucoma": 0.62, "normal": 0.34},
             "class_order": ["cataract", "glaucoma", "normal"],
-            "uncertainty_flag": False,
+            "uncertainty_flag": True,
         }
-        source_cad = {
-            "predicted_class": "Glaucoma",
-            "scores": {"Cataract": 0.04, "Glaucoma": 0.62, "Normal": 0.34},
-            "uncertainty_flag": False,
-        }
-        parsed, _ = self._capture_user_json(clf, source_cad=source_cad)
-        self.assertIn("python_calculated_facts", parsed)
-        self.assertEqual(
-            parsed["python_calculated_facts"]["score_separation"], "moderate"
-        )
+        parsed, _ = self._capture_user_json(clf)
+        self.assertTrue(parsed["uncertainty_flags"]["supplied_classifier_flag"])
+        self.assertEqual(parsed["score_separation"], "moderate")
+        self.assertNotIn("cad_input", parsed)
+        self.assertNotIn("python_calculated_facts", parsed)
+
+        without_flag, _ = self._capture_user_json(classifier_input())
+        self.assertNotIn("supplied_classifier_flag", without_flag["uncertainty_flags"])
 
 
 if __name__ == "__main__":

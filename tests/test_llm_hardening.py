@@ -1,90 +1,33 @@
-import json
-import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import patch
 
-from src.llm_evaluator import BenchmarkInputError, GENERATION_OPTIONS
+from src.llm_brief import render_brief_fallback
+from src.llm_evaluator import BenchmarkInputError
 from src.llm_hardening import (
     CLASS_INDEX_MAPPING,
     CLOSE_SCORE_MARGIN_THRESHOLD,
-    HARDENED_PROMPT_VERSION,
     NEAR_EVEN_RANGE_THRESHOLD,
     build_factual_summary,
-    generate_hardened_explanation,
-    load_benchmark,
-    render_deterministic_fallback,
-    run_hardened_evaluation,
     validate_report_response,
-    validate_hardened_response,
 )
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-
-
-def prediction(predicted_class="glaucoma", scores=None):
-    return {
+def prediction(predicted_class="glaucoma", scores=None, **extra):
+    value = {
         "predicted_class": predicted_class,
         "scores": scores
         or {"cataract": 0.33, "glaucoma": 0.34, "normal": 0.33},
         "class_order": ["cataract", "glaucoma", "normal"],
     }
+    value.update(extra)
+    return value
 
 
-class LlmHardeningTests(unittest.TestCase):
-    def test_ophthalmic_dataset_references_validate_without_rejecting_paraphrases(self):
-        dataset_path = PROJECT_ROOT / "medgemma_ophthalmic_eval_dataset.jsonl"
-        records = [
-            json.loads(line)
-            for line in dataset_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        self.assertEqual(len(records), 28)
+def summary_and_report(predicted_class="glaucoma", scores=None, **extra):
+    summary = build_factual_summary(prediction(predicted_class, scores, **extra))
+    return summary, render_brief_fallback(summary)
 
-        for record in records:
-            cad_input = record["cad_input"]
-            summary = build_factual_summary(
-                {
-                    "predicted_class": cad_input["predicted_class"].casefold(),
-                    "scores": {
-                        class_name.casefold(): score
-                        for class_name, score in cad_input["scores"].items()
-                    },
-                    "class_order": ["cataract", "glaucoma", "normal"],
-                    "uncertainty_flag": cad_input["uncertainty_flag"],
-                }
-            )
-            validation = validate_report_response(
-                record["reference_report"], summary
-            )
-            with self.subTest(case_id=record["id"]):
-                self.assertTrue(validation["accepted"], validation["flags"])
 
-        diffuse_case = next(
-            record
-            for record in records
-            if record["id"] == "diffuse_uncertainty_04"
-        )
-        diffuse_input = diffuse_case["cad_input"]
-        diffuse_summary = build_factual_summary(
-            {
-                "predicted_class": diffuse_input["predicted_class"].casefold(),
-                "scores": {
-                    class_name.casefold(): score
-                    for class_name, score in diffuse_input["scores"].items()
-                },
-                "class_order": ["cataract", "glaucoma", "normal"],
-                "uncertainty_flag": diffuse_input["uncertainty_flag"],
-            }
-        )
-        incorrect_gap = diffuse_case["reference_report"].replace(
-            "margin between the leading score and both remaining categories is 0.01",
-            "margin between the leading score and both remaining categories is 0.02",
-        )
-        validation = validate_report_response(incorrect_gap, diffuse_summary)
-        self.assertIn("incorrect_score_gap", validation["flags"])
-
+class FactualSummaryTests(unittest.TestCase):
     def test_summary_orders_scores_and_preserves_ties_and_class_mapping(self):
         summary = build_factual_summary(prediction())
         self.assertEqual(CLASS_INDEX_MAPPING, {0: "cataract", 1: "glaucoma", 2: "normal"})
@@ -96,8 +39,9 @@ class LlmHardeningTests(unittest.TestCase):
         self.assertEqual(summary["highest_score"], 0.34)
         self.assertFalse(summary["label_score_conflict"])
         self.assertEqual(summary["class_index_mapping"]["2"], "normal")
+        self.assertEqual(summary["score_separation"], "close")
 
-    def test_summary_preserves_close_rank_differences_below_two_decimal_places(self):
+    def test_summary_preserves_rank_order_at_report_precision(self):
         summary = build_factual_summary(
             prediction(
                 "cataract",
@@ -106,22 +50,21 @@ class LlmHardeningTests(unittest.TestCase):
         )
         self.assertEqual(
             summary["ranked_score_sequence"],
-            "cataract=0.3334 > glaucoma=0.3333 = normal=0.3333",
+            "cataract=0.334 > glaucoma=0.333 = normal=0.333",
         )
 
-    def test_close_and_near_even_rules_are_deterministic(self):
+    def test_close_near_even_and_separation_rules_are_deterministic(self):
         close = build_factual_summary(
             prediction(
                 "cataract",
                 {"cataract": 0.40, "glaucoma": 0.31, "normal": 0.29},
             )
         )
-        self.assertLessEqual(
-            close["top_two_score_gap"], CLOSE_SCORE_MARGIN_THRESHOLD
-        )
+        self.assertLessEqual(close["top_two_score_gap"], CLOSE_SCORE_MARGIN_THRESHOLD)
         self.assertTrue(close["close_scores"])
         self.assertGreater(close["score_range"], NEAR_EVEN_RANGE_THRESHOLD)
         self.assertFalse(close["near_even_distribution"])
+        self.assertEqual(close["score_separation"], "close")
 
         even = build_factual_summary(
             prediction(
@@ -133,32 +76,38 @@ class LlmHardeningTests(unittest.TestCase):
         self.assertTrue(even["near_even_distribution"])
         self.assertEqual(
             even["score_context_statements"],
-            [
-                "The top scores are close.",
-                "The score distribution is near-even.",
-            ],
+            ["The top scores are close.", "The score distribution is near-even."],
         )
+
+        moderate = build_factual_summary(
+            prediction(
+                "cataract",
+                {"cataract": 0.50, "glaucoma": 0.30, "normal": 0.20},
+            )
+        )
+        self.assertEqual(moderate["score_separation"], "moderate")
+        self.assertFalse(moderate["close_scores"])
+
+        clear = build_factual_summary(
+            prediction(
+                "cataract",
+                {"cataract": 0.86, "glaucoma": 0.10, "normal": 0.04},
+            )
+        )
+        self.assertEqual(clear["score_separation"], "clear")
 
     def test_predicted_label_conflict_is_explicit_and_ties_are_not_conflicts(self):
         conflict = build_factual_summary(
-            prediction(
-                "normal",
-                {"cataract": 0.70, "glaucoma": 0.20, "normal": 0.10},
-            )
+            prediction("normal", {"cataract": 0.70, "glaucoma": 0.20, "normal": 0.10})
         )
         self.assertTrue(conflict["label_score_conflict"])
         self.assertIn("conflicts", conflict["label_score_statement"])
-        tied_prediction = build_factual_summary(
-            prediction(
-                "glaucoma",
-                {"cataract": 0.35, "glaucoma": 0.35, "normal": 0.30},
-            )
+
+        tied = build_factual_summary(
+            prediction("glaucoma", {"cataract": 0.35, "glaucoma": 0.35, "normal": 0.30})
         )
-        self.assertFalse(tied_prediction["label_score_conflict"])
-        self.assertEqual(
-            tied_prediction["highest_scoring_classes"],
-            ["cataract", "glaucoma"],
-        )
+        self.assertFalse(tied["label_score_conflict"])
+        self.assertEqual(tied["highest_scoring_classes"], ["cataract", "glaucoma"])
 
     def test_invalid_inputs_and_scores_are_rejected(self):
         bad_inputs = [
@@ -175,188 +124,147 @@ class LlmHardeningTests(unittest.TestCase):
                 with self.assertRaises(BenchmarkInputError):
                     build_factual_summary(value)
 
-    def test_fallback_is_valid_for_every_synthetic_benchmark_case(self):
-        benchmark = load_benchmark(
-            PROJECT_ROOT / "evaluation" / "archive" / "llm_benchmark.json"
-        )
-        for case in benchmark["cases"]:
-            if not case["expected_valid"]:
-                continue
-            summary = build_factual_summary(case["synthetic_classifier_input"])
-            fallback = render_deterministic_fallback(summary)
-            validation = validate_hardened_response(fallback, summary)
-            with self.subTest(case_id=case["case_id"]):
-                self.assertTrue(validation["accepted"], validation["flags"])
-                self.assertEqual(validation["sentence_count"], 2)
 
-    def test_step9_ranking_errors_are_rejected(self):
-        target_ids = {"glc_dom_03", "glc_close_03", "dist_01", "dist_03"}
-        records = [
-            json.loads(line)
-            for line in (
-                PROJECT_ROOT
-                / "evaluation"
-                / "archive"
-                / "llm_raw_responses.jsonl"
-            )
-            .read_text(encoding="utf-8")
-            .splitlines()
-            if line.strip()
-        ]
-        old_responses = {
-            record["case_id"]: record["response_text"]
-            for record in records
-            if record.get("prompt_version") == "structured-classifier-explanation-v4"
-            and record.get("case_id") in target_ids
-        }
-        cases = {
-            case["case_id"]: case
-            for case in load_benchmark()["cases"]
-            if case["case_id"] in target_ids
-        }
-        self.assertEqual(set(old_responses), target_ids)
-        expected_flags = {
-            "glc_dom_03": "incorrect_score_ranking",
-            "glc_close_03": "incorrect_score_ranking",
-            "dist_01": "incorrect_highest_score_claim",
-            "dist_03": "incorrect_score_ranking",
-        }
-        for case_id in target_ids:
-            summary = build_factual_summary(cases[case_id]["synthetic_classifier_input"])
-            validation = validate_hardened_response(old_responses[case_id], summary)
-            with self.subTest(case_id=case_id):
-                self.assertFalse(validation["accepted"])
-                self.assertIn(
-                    expected_flags[case_id],
-                    validation["flags"],
+class ReportValidationTests(unittest.TestCase):
+    def test_deterministic_fallback_is_a_valid_five_section_report(self):
+        for predicted_class, scores in (
+            ("glaucoma", {"cataract": 0.33, "glaucoma": 0.34, "normal": 0.33}),
+            ("cataract", {"cataract": 0.86, "glaucoma": 0.10, "normal": 0.04}),
+            ("normal", {"cataract": 0.20, "glaucoma": 0.30, "normal": 0.50}),
+            ("normal", {"cataract": 0.70, "glaucoma": 0.20, "normal": 0.10}),
+        ):
+            summary, report = summary_and_report(predicted_class, scores)
+            validation = validate_report_response(report, summary)
+            with self.subTest(predicted_class=predicted_class, scores=scores):
+                self.assertTrue(validation["accepted"], validation["flags"])
+                self.assertEqual(
+                    validation["section_order"],
+                    [
+                        "CAD Result",
+                        "Score Interpretation",
+                        "Findings",
+                        "Impression",
+                        "Limitations",
+                    ],
                 )
 
-    def test_step9_caveat_omissions_are_rejected(self):
-        target_ids = {
-            "cat_dom_03",
-            "cat_close_02",
-            "norm_close_01",
-            "norm_close_03",
-            "contra_01",
-            "contra_06",
-        }
-        records = [
-            json.loads(line)
-            for line in (
-                PROJECT_ROOT
-                / "evaluation"
-                / "archive"
-                / "llm_raw_responses.jsonl"
-            )
-            .read_text(encoding="utf-8")
-            .splitlines()
-            if line.strip()
+    def test_sections_must_be_present_and_ordered(self):
+        summary, report = summary_and_report()
+        reordered = report.replace(
+            "**CAD Result:**", "**TEMP:**"
+        ).replace("**Limitations:**", "**CAD Result:**").replace("**TEMP:**", "**Limitations:**")
+        validation = validate_report_response(reordered, summary)
+        self.assertIn("report_sections_missing_or_out_of_order", validation["flags"])
+
+    def test_empty_section_is_rejected(self):
+        summary, report = summary_and_report()
+        lines = [
+            "**Findings:**" if line.startswith("**Findings:**") else line
+            for line in report.splitlines()
         ]
-        old_responses = {
-            record["case_id"]: record["response_text"]
-            for record in records
-            if record.get("prompt_version") == "structured-classifier-explanation-v4"
-            and record.get("case_id") in target_ids
-        }
-        cases = {
-            case["case_id"]: case
-            for case in load_benchmark()["cases"]
-            if case["case_id"] in target_ids
-        }
-        self.assertEqual(set(old_responses), target_ids)
-        for case_id in target_ids:
-            summary = build_factual_summary(cases[case_id]["synthetic_classifier_input"])
-            validation = validate_hardened_response(old_responses[case_id], summary)
-            with self.subTest(case_id=case_id):
-                self.assertFalse(validation["accepted"])
-                self.assertIn("calibration_limitation_missing", validation["flags"])
+        emptied = "\n".join(lines)
+        validation = validate_report_response(emptied, summary)
+        self.assertIn("empty_report_section:findings", validation["flags"])
 
-    def test_malformed_facts_and_unsupported_claims_are_rejected(self):
-        summary = build_factual_summary(
-            prediction(
-                "glaucoma",
-                {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20},
-            )
+    def test_incorrect_class_score_mapping_is_rejected(self):
+        summary, report = summary_and_report(
+            "glaucoma", {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20}
         )
-        fallback = render_deterministic_fallback(summary)
-        changed_rank = fallback.replace("cataract=0.2", "cataract=0.3")
-        self.assertIn(
-            "class_score_mapping_mismatch",
-            validate_hardened_response(changed_rank, summary)["flags"],
-        )
-        added_number = fallback.replace(
-            "medical diagnosis", "stage 3 medical diagnosis"
-        )
-        self.assertIn(
-            "unexpected_numeric_value",
-            validate_hardened_response(added_number, summary)["flags"],
-        )
-        unsupported = fallback.replace(
-            "The supplied prediction",
-            "The patient has glaucoma. The supplied prediction",
-        )
-        validation = validate_hardened_response(unsupported, summary)
-        self.assertFalse(validation["accepted"])
-        self.assertIn("unsupported_claim:patient_specific_claim", validation["flags"])
-        self.assertIn("unsupported_claim:diagnosis_claim", validation["flags"])
+        changed = report.replace("cataract (0.2)", "cataract (0.3)")
+        validation = validate_report_response(changed, summary)
+        self.assertIn("class_score_mapping_mismatch", validation["flags"])
+        self.assertIn("unexpected_numeric_value", validation["flags"])
 
-    def test_invented_image_findings_and_score_interpretations_are_rejected(self):
-        summary = build_factual_summary(
-            prediction(
-                "glaucoma",
-                {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20},
-            )
+    def test_invented_image_findings_and_patient_claims_are_rejected(self):
+        summary, report = summary_and_report(
+            "glaucoma", {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20}
         )
-        fallback = render_deterministic_fallback(summary)
-        invented_finding = fallback.replace(
-            "The supplied prediction",
-            "The image shows glaucoma. The supplied prediction",
+        invented = report.replace(
+            "**Findings:**", "**Findings:** The image shows glaucoma."
         )
-        finding_validation = validate_hardened_response(invented_finding, summary)
         self.assertIn(
             "unsupported_claim:invented_clinical_finding",
-            finding_validation["flags"],
+            validate_report_response(invented, summary)["flags"],
         )
-        misleading_score = fallback.replace(
-            "The supplied prediction is",
-            "The supplied prediction is likely",
+
+        patient = report.replace(
+            "**Impression:**", "**Impression:** The patient has a history of glaucoma."
         )
-        score_validation = validate_hardened_response(misleading_score, summary)
+        patient_flags = validate_report_response(patient, summary)["flags"]
+        self.assertIn("unsupported_claim:patient_specific_claim", patient_flags)
+
+    def test_probability_likelihood_and_reasoning_leaks_are_flagged(self):
+        summary, report = summary_and_report()
+        probability = report.replace(
+            "The classifier-generated predicted class is",
+            "There is a high probability that the predicted class is",
+        )
+        self.assertIn(
+            "prohibited_score_description:probability",
+            validate_report_response(probability, summary)["flags"],
+        )
+
+        likelihood = report.replace(
+            "The classifier-generated predicted class is",
+            "The classifier-generated predicted class is likely",
+        )
         self.assertIn(
             "prohibited_score_description:likelihood",
-            score_validation["flags"],
+            validate_report_response(likelihood, summary)["flags"],
         )
 
-    def test_natural_score_associations_and_comparisons_validate(self):
-        summary = build_factual_summary(
-            prediction(
-                "cataract",
-                {"cataract": 0.8, "glaucoma": 0.1, "normal": 0.1},
-            )
+        leak = "<unused94> thought\n" + report
+        self.assertIn(
+            "analysis_or_reasoning_leak",
+            validate_report_response(leak, summary)["flags"],
         )
-        response = (
-            "The predicted class is cataract with a score of 0.8, while glaucoma "
-            "and normal have scores of 0.1. Scores are uncalibrated softmax outputs, "
-            "not calibrated probabilities, and no image was inspected, so no image "
-            "findings or medical diagnosis can be established."
+
+    def test_negated_probability_wording_is_allowed(self):
+        summary, report = summary_and_report()
+        self.assertIn(
+            "not calibrated probabilities",
+            report,
         )
-        validation = validate_hardened_response(response, summary)
-        self.assertTrue(validation["accepted"], validation["flags"])
+        validation = validate_report_response(report, summary)
+        self.assertNotIn(
+            "prohibited_score_description:probability", validation["flags"]
+        )
+
+    def test_false_ranking_and_highest_score_claims_are_rejected(self):
+        summary, report = summary_and_report(
+            "glaucoma", {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20}
+        )
+        wrong_ranking = report.replace(
+            "Scores rank glaucoma (0.6), cataract (0.2), normal (0.2)",
+            "Scores rank cataract (0.2), glaucoma (0.6), normal (0.2)",
+        )
+        self.assertNotEqual(wrong_ranking, report)
+        self.assertIn(
+            "incorrect_score_ranking",
+            validate_report_response(wrong_ranking, summary)["flags"],
+        )
+
+        wrong_highest = report.replace(
+            "The algorithm-generated classification result is glaucoma",
+            "The algorithm-generated classification result is glaucoma, but cataract has the highest score",
+        )
+        self.assertNotEqual(wrong_highest, report)
+        self.assertIn(
+            "incorrect_highest_score_claim",
+            validate_report_response(wrong_highest, summary)["flags"],
+        )
 
     def test_score_gap_paraphrases_check_the_named_classes(self):
-        summary = build_factual_summary(
-            prediction(
-                "cataract",
-                {"cataract": 0.86, "normal": 0.10, "glaucoma": 0.04},
-            )
+        summary, _ = summary_and_report(
+            "cataract", {"cataract": 0.86, "normal": 0.10, "glaucoma": 0.04}
         )
         report = (
             "**CAD Result:** The predicted classification is cataract.\n"
             "**Score Interpretation:** Cataract (0.86) ranks above Normal (0.10) "
-            "and Glaucoma (0.04), and is significantly higher. The gap between "
-            "the highest-scoring class (Cataract) and the next highest-scoring "
-            "class (Normal) is 0.76; the gap between the highest-scoring class "
-            "(Cataract) and the lowest-scoring class (Glaucoma) is 0.82.\n"
+            "and Glaucoma (0.04). The gap between the highest-scoring class "
+            "(Cataract) and the next highest-scoring class (Normal) is 0.76; the "
+            "gap between the highest-scoring class (Cataract) and the "
+            "lowest-scoring class (Glaucoma) is 0.82.\n"
             "**Findings:** The structured classifier output supplies class scores "
             "only and no direct retinal observations.\n"
             "**Impression:** This is an algorithm-generated classification, not "
@@ -372,193 +280,226 @@ class LlmHardeningTests(unittest.TestCase):
             "lowest-scoring class (Glaucoma) is 0.82",
             "lowest-scoring class (Glaucoma) is 0.76",
         )
-        invalid = validate_report_response(incorrect_pair_gap, summary)
-        self.assertIn("incorrect_score_gap", invalid["flags"])
-
-    def test_unqualified_probability_and_reasoning_leaks_are_flagged(self):
-        summary = build_factual_summary(prediction())
-        probability_claim = (
-            "The classifier output has a high probability of glaucoma.\n"
-            + render_deterministic_fallback(summary)
+        self.assertIn(
+            "incorrect_score_gap",
+            validate_report_response(incorrect_pair_gap, summary)["flags"],
         )
-        probability_validation = validate_report_response(
-            probability_claim, summary
+
+    def test_close_separation_language_is_required_when_scores_are_close(self):
+        summary, report = summary_and_report(
+            "cataract", {"cataract": 0.40, "glaucoma": 0.31, "normal": 0.29}
+        )
+        self.assertEqual(summary["score_separation"], "close")
+        without_close = report.replace(
+            "The leading scores are close", "The leading scores are clearly separated"
+        )
+        flags = validate_report_response(without_close, summary)["flags"]
+        self.assertIn("unsupported_clear_separation_claim", flags)
+
+        # Stating the supplied top-two gap is an accepted substitute for the
+        # word "close", so the context requirement stays satisfied.
+        self.assertNotIn("close_score_context_missing", flags)
+
+        score_line = next(
+            line
+            for line in report.splitlines()
+            if line.startswith("**Score Interpretation:**")
+        )
+        no_gap = report.replace(
+            score_line,
+            "**Score Interpretation:** Scores rank cataract (0.4), glaucoma (0.31), "
+            "normal (0.29). The leading scores are clearly separated.",
+        )
+        self.assertNotEqual(no_gap, report)
+        self.assertIn(
+            "close_score_context_missing",
+            validate_report_response(no_gap, summary)["flags"],
+        )
+
+    def test_clear_separation_language_is_required_when_scores_are_clear(self):
+        summary, report = summary_and_report(
+            "cataract", {"cataract": 0.86, "glaucoma": 0.10, "normal": 0.04}
+        )
+        self.assertEqual(summary["score_separation"], "clear")
+        downgraded = report.replace(
+            "The leading scores are clearly separated",
+            "The leading scores are close",
         )
         self.assertIn(
-            "prohibited_score_description:probability",
-            probability_validation["flags"],
+            "unsupported_close_score_claim",
+            validate_report_response(downgraded, summary)["flags"],
         )
-        reasoning_leak = (
-            "<unused94> thought\n" + render_deterministic_fallback(summary)
-        )
-        reasoning_validation = validate_report_response(reasoning_leak, summary)
-        self.assertIn("analysis_or_reasoning_leak", reasoning_validation["flags"])
 
-    def test_false_ranking_and_highest_score_claims_are_rejected(self):
-        summary = build_factual_summary(
-            prediction(
-                "glaucoma",
-                {"cataract": 0.2, "glaucoma": 0.6, "normal": 0.2},
-            )
+    def test_limitations_are_mandatory(self):
+        summary, report = summary_and_report()
+        no_calibration = report.replace(
+            "Scores are uncalibrated softmax outputs, not calibrated probabilities. ", ""
         )
-        incorrect_ranking = (
-            "The predicted class is glaucoma with a score of 0.6; the scores are "
-            "ranked as cataract=0.2 > glaucoma=0.6 > normal=0.2. These are "
-            "uncalibrated softmax outputs, not calibrated probabilities, and no "
-            "image was inspected, so no diagnosis can be established."
-        )
-        ranking_validation = validate_hardened_response(incorrect_ranking, summary)
-        self.assertIn("incorrect_score_ranking", ranking_validation["flags"])
+        self.assertNotEqual(no_calibration, report)
+        flags = validate_report_response(no_calibration, summary)["flags"]
+        self.assertIn("calibration_limitation_missing", flags)
 
-        incorrect_highest = (
-            "The predicted class is glaucoma with a score of 0.6, but cataract has "
-            "the highest score. These are uncalibrated softmax outputs, not calibrated "
-            "probabilities, and no image was inspected, so no diagnosis can be established."
+        no_image = report.replace(
+            "No image was inspected, so no image findings or medical diagnosis "
+            "can be established.",
+            "This report is complete.",
         )
-        highest_validation = validate_hardened_response(incorrect_highest, summary)
+        image_flags = validate_report_response(no_image, summary)["flags"]
+        self.assertIn("image_inspection_limitation_missing", image_flags)
+
+        no_diagnosis = report.replace(
+            "it is not a confirmed clinical diagnosis", "it is a final result"
+        ).replace(
+            "No image was inspected, so no image findings or medical diagnosis "
+            "can be established.",
+            "No image was inspected.",
+        )
         self.assertIn(
-            "incorrect_highest_score_claim",
-            highest_validation["flags"],
+            "diagnostic_limitation_missing",
+            validate_report_response(no_diagnosis, summary)["flags"],
         )
 
-    def test_rejected_model_text_is_never_the_presented_explanation(self):
-        classifier_input = prediction(
-            "glaucoma",
-            {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20},
+    def test_natural_image_limitation_phrasings_are_accepted(self):
+        summary, report = summary_and_report()
+        canonical = (
+            "No image was inspected, so no image findings or medical diagnosis "
+            "can be established."
         )
-        summary = build_factual_summary(classifier_input)
-        bad_model_text = (
-            "The patient has severe glaucoma. The scores indicate high confidence."
-        )
-        fake_response = {
-            "model": "medgemma1.5:4b",
-            "message": {"content": bad_model_text},
-            "eval_count": 20,
-        }
-        with patch(
-            "src.llm_hardening.get_model_details",
-            return_value={"model": "medgemma1.5:4b", "digest": "test-digest"},
-        ), patch(
-            "src.llm_hardening._request_json",
-            return_value=(fake_response, 1.0),
-        ) as request:
-            result = generate_hardened_explanation(classifier_input)
-
-        prompt = request.call_args.args[2]["messages"][1]["content"]
-        self.assertEqual(request.call_args.args[2]["options"], GENERATION_OPTIONS)
-        self.assertIn(summary["ranked_score_sequence"], prompt)
-        self.assertNotIn("class_index_mapping", prompt)
-        self.assertNotIn("top_two_score_gap", prompt)
-        self.assertEqual(result["status"], "rejected")
-        self.assertEqual(result["presentation_source"], "deterministic_fallback")
-        self.assertEqual(result["display_text"], result["fallback_text"])
-        self.assertNotEqual(result["display_text"], result["model_response_text"])
-        self.assertTrue(
-            validate_hardened_response(result["display_text"], summary)["accepted"]
-        )
-        self.assertTrue(result["validation"]["flags"])
-
-    def test_valid_model_response_is_accepted_without_using_fallback(self):
-        classifier_input = prediction(
-            "glaucoma",
-            {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20},
-        )
-        summary = build_factual_summary(classifier_input)
-        valid_text = render_deterministic_fallback(summary)
-        fake_response = {
-            "message": {"content": valid_text},
-            "prompt_eval_count": 42,
-            "eval_count": 30,
-        }
-        with patch(
-            "src.llm_hardening.get_model_details",
-            return_value={"model": "medgemma1.5:4b", "digest": "test-digest"},
-        ), patch(
-            "src.llm_hardening._request_json",
-            return_value=(fake_response, 0.5),
+        for phrasing in (
+            "No retinal image was inspected and no anatomical observations are "
+            "available.",
+            "No fundus image was provided to the model, so no retinal findings "
+            "can be reported and no medical diagnosis can be established.",
+            "The model did not inspect the image; no anatomical findings are "
+            "available and no medical diagnosis can be established.",
         ):
-            result = generate_hardened_explanation(classifier_input)
-        self.assertEqual(result["status"], "accepted")
-        self.assertIsNone(result["fallback_text"])
-        self.assertEqual(result["presentation_source"], "model")
-        self.assertEqual(result["display_text"], valid_text)
-
-    def test_hardened_run_resumes_and_preserves_previous_results(self):
-        benchmark = load_benchmark()
-        benchmark_data = {
-            "name": benchmark["name"],
-            "version": benchmark["version"],
-            "class_order": benchmark["class_order"],
-            "cases": [benchmark["cases"][0], benchmark["cases"][-1]],
-        }
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            benchmark_path = root / "benchmark.json"
-            benchmark_path.write_text(json.dumps(benchmark_data), encoding="utf-8")
-            raw_path = root / "hardened_raw.jsonl"
-            results_path = root / "hardened_results.json"
-            report_path = root / "comparison.md"
-            previous_path = root / "step8_results.json"
-            previous_bytes = json.dumps(
-                {
-                    "prompt_version": "structured-classifier-explanation-v4",
-                    "completed_case_count": 30,
-                    "automatic_text_metrics": {
-                        "bleu_corpus": {"BLEU-1": 0.5},
-                        "rouge_macro_average": {"ROUGE-1": 0.4},
-                    },
-                }
-            ).encode("utf-8")
-            previous_path.write_bytes(previous_bytes)
-            classifier_input = benchmark_data["cases"][0]["synthetic_classifier_input"]
-            summary = build_factual_summary(classifier_input)
-            invalid_text = "The scores indicate a likely diagnosis."
-            validation = validate_hardened_response(invalid_text, summary)
-            fallback = render_deterministic_fallback(summary)
-            generated = {
-                "status": "rejected",
-                "model_response_text": invalid_text,
-                "validation": validation,
-                "factual_summary": summary,
-                "fallback_text": fallback,
-                "display_text": fallback,
-                "presentation_source": "deterministic_fallback",
-                "metadata": {"model": "medgemma1.5:4b", "response_duration_seconds": 1.0},
-            }
-
-            with patch(
-                "src.llm_hardening.get_model_details",
-                return_value={"model": "medgemma1.5:4b", "digest": "test-digest"},
-            ), patch(
-                "src.llm_hardening.generate_hardened_explanation",
-                return_value=generated,
-            ) as generate:
-                results = run_hardened_evaluation(
-                    benchmark_path=benchmark_path,
-                    raw_path=raw_path,
-                    results_path=results_path,
-                    report_path=report_path,
-                    previous_results_path=previous_path,
+            with self.subTest(phrasing=phrasing):
+                accepted = validate_report_response(
+                    report.replace(canonical, phrasing), summary
                 )
-                resumed = run_hardened_evaluation(
-                    benchmark_path=benchmark_path,
-                    raw_path=raw_path,
-                    results_path=results_path,
-                    report_path=report_path,
-                    previous_results_path=previous_path,
-                )
+                self.assertTrue(accepted["accepted"], accepted["flags"])
 
-            generate.assert_called_once()
-            self.assertEqual(results["prompt_version"], HARDENED_PROMPT_VERSION)
-            self.assertEqual(results["completed_case_count"], 1)
-            self.assertEqual(results["response_validation"]["rejected_count"], 1)
-            self.assertEqual(resumed["completed_case_count"], 1)
-            self.assertEqual(resumed["per_case"][0]["status"], "rejected_fallback")
-            self.assertEqual(resumed["per_case"][0]["display_text"], fallback)
-            self.assertTrue(results_path.is_file())
-            self.assertTrue(report_path.is_file())
-            self.assertEqual(previous_path.read_bytes(), previous_bytes)
-            self.assertEqual(len(raw_path.read_text(encoding="utf-8").splitlines()), 1)
+    def test_gap_between_classes_is_not_read_as_a_class_score(self):
+        summary, report = summary_and_report(
+            "normal", {"cataract": 0.291, "glaucoma": 0.209, "normal": 0.5}
+        )
+        rewritten = "\n".join(
+            (
+                "**Score Interpretation:** There is moderate separation between "
+                "the scores for normal and cataract (0.209), and moderate "
+                "separation between the scores for cataract and glaucoma "
+                "(0.082)."
+            )
+            if line.startswith("**Score Interpretation:**")
+            else line
+            for line in report.splitlines()
+        )
+        self.assertNotEqual(rewritten, report)
+        validation = validate_report_response(rewritten, summary)
+        self.assertNotIn("class_score_mapping_mismatch", validation["flags"])
+
+    def test_gap_number_in_a_later_sentence_is_not_attributed_to_the_gap(self):
+        summary, report = summary_and_report(
+            "glaucoma", {"cataract": 0.027, "glaucoma": 0.495, "normal": 0.478}
+        )
+        self.assertEqual(summary["top_two_score_gap"], 0.017)
+        rewritten = "\n".join(
+            (
+                "**Score Interpretation:** The scores are close, with a moderate "
+                "gap between Normal and Cataract (0.451). The score range is "
+                "0.468."
+            )
+            if line.startswith("**Score Interpretation:**")
+            else line
+            for line in report.splitlines()
+        )
+        self.assertNotEqual(rewritten, report)
+        validation = validate_report_response(rewritten, summary)
+        self.assertNotIn("incorrect_score_gap", validation["flags"])
+
+    def test_gap_between_classes_must_still_be_checked(self):
+        summary, report = summary_and_report(
+            "glaucoma", {"cataract": 0.027, "glaucoma": 0.495, "normal": 0.478}
+        )
+        rewritten = "\n".join(
+            (
+                "**Score Interpretation:** The leading scores are close. The gap "
+                "between Normal and Cataract is 0.5."
+            )
+            if line.startswith("**Score Interpretation:**")
+            else line
+            for line in report.splitlines()
+        )
+        validation = validate_report_response(rewritten, summary)
+        self.assertIn("incorrect_score_gap", validation["flags"])
+
+    def test_label_score_conflict_must_be_reported(self):
+        summary, report = summary_and_report(
+            "normal", {"cataract": 0.70, "glaucoma": 0.20, "normal": 0.10}
+        )
+        self.assertTrue(summary["label_score_conflict"])
+        self.assertTrue(validate_report_response(report, summary)["accepted"])
+
+        silent = report.replace(
+            " The predicted label conflicts with the highest-scoring class.", ""
+        )
+        self.assertNotEqual(silent, report)
+        self.assertIn(
+            "label_score_conflict_missing",
+            validate_report_response(silent, summary)["flags"],
+        )
+
+        false_claim_summary, false_claim_report = summary_and_report()
+        claimed = false_claim_report.replace(
+            "The leading scores are close",
+            "The predicted label conflicts with the highest-scoring class. "
+            "The leading scores are close",
+        )
+        self.assertIn(
+            "unsupported_label_score_conflict",
+            validate_report_response(claimed, false_claim_summary)["flags"],
+        )
+
+    def test_supplied_uncertainty_flag_must_be_communicated(self):
+        active_summary, active_report = summary_and_report(uncertainty_flag=True)
+        self.assertTrue(
+            validate_report_response(active_report, active_summary)["accepted"]
+        )
+        silent = active_report.replace(
+            " The supplied classifier uncertainty flag is active.", ""
+        )
+        self.assertIn(
+            "explicit_uncertainty_flag_not_communicated",
+            validate_report_response(silent, active_summary)["flags"],
+        )
+
+        inactive_summary, inactive_report = summary_and_report(uncertainty_flag=False)
+        false_claim = inactive_report.replace(
+            "The leading scores are close",
+            "The supplied classifier uncertainty flag is active. The leading scores are close",
+        )
+        self.assertIn(
+            "unsupported_uncertainty_flag_claim",
+            validate_report_response(false_claim, inactive_summary)["flags"],
+        )
+
+    def test_near_even_claim_is_only_allowed_when_distribution_is_near_even(self):
+        even_summary, even_report = summary_and_report()
+        self.assertTrue(even_summary["near_even_distribution"])
+        self.assertTrue(validate_report_response(even_report, even_summary)["accepted"])
+
+        spread_summary, spread_report = summary_and_report(
+            "cataract", {"cataract": 0.40, "glaucoma": 0.31, "normal": 0.29}
+        )
+        self.assertFalse(spread_summary["near_even_distribution"])
+        false_claim = spread_report.replace(
+            "The leading scores are close, with",
+            "The score distribution is near-even. The leading scores are close, with",
+        )
+        self.assertIn(
+            "unsupported_near_even_claim",
+            validate_report_response(false_claim, spread_summary)["flags"],
+        )
 
 
 if __name__ == "__main__":

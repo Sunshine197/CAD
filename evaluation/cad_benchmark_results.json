@@ -1,0 +1,112 @@
+{
+  "benchmark_version": "cad-output-benchmark-v2",
+  "prompt_version": "medgemma-cad-report-v5",
+  "validation_version": "cad-output-report-validation-v3",
+  "generation_options": {
+    "temperature": 0.2,
+    "seed": 42,
+    "num_predict": 1024,
+    "frequency_penalty": 0.4
+  },
+  "think": false,
+  "score_decimals": 3,
+  "model": "medgemma1.5:4b",
+  "model_digest": "433252621ab154668b5d8be6aff6c1b771bacba045e46e6193da8d6ad1630f2c",
+  "generated_at": "2026-12-10T21:40:00.661285+00:00",
+  "acceptance": {
+    "cases": 63,
+    "accepted": 63,
+    "rejected": 0,
+    "acceptance_rate": 1.0,
+    "rejection_rate": 0.0,
+    "first_attempt_accepted": 63,
+    "first_attempt_acceptance_rate": 1.0,
+    "retry_attempted": 0,
+    "retry_recovered": 0
+  },
+  "classifier_context": {
+    "cases_where_prediction_matches_true_label": 39,
+    "classifier_agreement_rate": 0.619,
+    "note": "Agreement is reported for context only.  Report quality is judged on fidelity to the emitted classifier output, including cases where the classifier itself is wrong."
+  },
+  "failure_flags": {},
+  "failure_categories": {},
+  "buckets": [
+    {
+      "predicted_class": "cataract",
+      "separation": "close",
+      "cases": 5,
+      "accepted": 5,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "cataract",
+      "separation": "moderate",
+      "cases": 6,
+      "accepted": 6,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "cataract",
+      "separation": "clear",
+      "cases": 8,
+      "accepted": 8,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "glaucoma",
+      "separation": "close",
+      "cases": 8,
+      "accepted": 8,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "glaucoma",
+      "separation": "moderate",
+      "cases": 8,
+      "accepted": 8,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "glaucoma",
+      "separation": "clear",
+      "cases": 8,
+      "accepted": 8,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "normal",
+      "separation": "close",
+      "cases": 4,
+      "accepted": 4,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "normal",
+      "separation": "moderate",
+      "cases": 8,
+      "accepted": 8,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "normal",
+      "separation": "clear",
+      "cases": 8,
+      "accepted": 8,
+      "acceptance_rate": 1.0
+    }
+  ],
+  "diagnostics": {
+    "cases_with_truncated_generation": 0,
+    "cases_with_stripped_thought_trace": 0,
+    "cases_using_deterministic_fallback": 0,
+    "mean_response_seconds": 8.379,
+    "median_response_seconds": 8.311
+  },
+  "criterion": "A case is accepted only when the deterministic validator reports zero flags. Scores, ranking, gaps, and separation language must match the CAD output exactly; the five sections must appear in order; and the report must carry the calibration, image, and diagnostic limitations. No human-written answer key and no text-similarity metric is involved.",
+  "limitations": [
+    "Cases are drawn from the held-out test split of the training archive, not from a clinical cohort.",
+    "The classifier emits no uncertainty flag and its argmax always equals the predicted label, so the uncertainty-flag and label-score-conflict branches are covered by unit tests rather than by this benchmark.",
+    "Acceptance measures faithfulness to the supplied CAD output, not the clinical correctness of the classifier."
+  ]
+}

@@ -1,6 +1,6 @@
 import io
 import json
-import math
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -8,24 +8,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.llm_evaluator import (
-    BenchmarkInputError,
+    CLASS_ORDER,
     GENERATION_OPTIONS,
-    HUMAN_REVIEW_RUBRIC,
+    SCORE_DECIMALS,
+    BenchmarkInputError,
     OllamaError,
+    _append_raw_record,
+    _atomic_write_json,
+    _json_bytes,
+    _read_raw_records,
     _request_json,
-    corpus_bleu,
-    generate_explanation,
-    load_benchmark,
-    rouge_scores,
-    run_evaluation,
-    summarize_manual_reviews,
-    tokenize,
+    get_model_details,
+    quantize_scores,
     validate_classifier_input,
-    validate_response_text,
 )
-
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def valid_prediction():
@@ -44,172 +40,158 @@ class MockResponse(io.BytesIO):
         self.close()
 
 
-class LlmEvaluatorTests(unittest.TestCase):
-    def test_benchmark_has_unique_cases_and_expected_scenario_coverage(self):
-        benchmark = load_benchmark(
-            PROJECT_ROOT / "evaluation" / "archive" / "llm_benchmark.json"
-        )
-        cases = benchmark["cases"]
-        self.assertEqual(len(cases), 34)
-        self.assertEqual(sum(case["expected_valid"] for case in cases), 30)
-        self.assertEqual(len({case["case_id"] for case in cases}), len(cases))
-        scenarios = {case["scenario"] for case in cases}
-        self.assertIn("dominant_cataract", scenarios)
-        self.assertIn("dominant_glaucoma", scenarios)
-        self.assertIn("dominant_normal", scenarios)
-        self.assertIn("close_scores", scenarios)
-        self.assertIn("distributed_scores", scenarios)
-        self.assertIn("contradictory_label_and_ranking", scenarios)
+class ClassifierInputContractTests(unittest.TestCase):
+    def test_valid_input_is_normalized_to_canonical_class_order(self):
+        clean = validate_classifier_input(valid_prediction())
+        self.assertEqual(clean["predicted_class"], "glaucoma")
+        self.assertEqual(clean["class_order"], list(CLASS_ORDER))
         self.assertEqual(
-            sum(not case["expected_valid"] for case in cases),
-            4,
+            clean["scores"], {"cataract": 0.2, "glaucoma": 0.6, "normal": 0.2}
         )
+        self.assertIsInstance(clean["scores"]["glaucoma"], float)
 
-    def test_validator_rejects_malformed_scores_but_keeps_contradictions_testable(self):
+    def test_label_score_contradiction_is_preserved_not_resolved(self):
         contradictory = valid_prediction()
         contradictory["predicted_class"] = "cataract"
-        self.assertEqual(validate_classifier_input(contradictory)["predicted_class"], "cataract")
-
-        invalid = valid_prediction()
-        invalid["scores"].pop("normal")
-        with self.assertRaisesRegex(BenchmarkInputError, "exactly the three"):
-            validate_classifier_input(invalid)
-
-        invalid = valid_prediction()
-        invalid["scores"]["normal"] = float("nan")
-        with self.assertRaisesRegex(BenchmarkInputError, "finite"):
-            validate_classifier_input(invalid)
-
-        invalid = valid_prediction()
-        invalid["scores"]["cataract"] = 0.9
-        with self.assertRaisesRegex(BenchmarkInputError, "sum"):
-            validate_classifier_input(invalid)
-
-    def test_tokenizer_nfkc_normalizes_and_case_folds(self):
-        self.assertEqual(tokenize("ＣＡＴ, Cat!"), ["cat", "cat"])
-
-    def test_response_checks_flag_sentence_count_missing_caveat_and_score_language(self):
-        response = (
-            "The output gives a confidence estimate and a likelihood ranking. "
-            "These are calibrated probabilities. "
-            "The explanation also adds a third sentence."
-        )
-        validation = validate_response_text(response)
-        self.assertEqual(validation["sentence_count"], 3)
-        self.assertFalse(validation["exactly_two_sentences"])
-        self.assertFalse(validation["contains_uncalibrated_softmax_statement"])
         self.assertEqual(
-            validation["prohibited_score_descriptions"],
-            ["confidence", "likelihood", "calibrated_probabilities"],
+            validate_classifier_input(contradictory)["predicted_class"], "cataract"
         )
-        self.assertFalse(validation["passed"])
-        self.assertIn("sentence_count_not_two", validation["flags"])
-        self.assertIn("missing_uncalibrated_softmax_statement", validation["flags"])
 
-    def test_response_checks_accept_required_statement_and_negated_terms(self):
-        response = "The prediction is normal. Scores are uncalibrated softmax outputs, not calibrated probabilities."
-        validation = validate_response_text(response)
-        self.assertEqual(validation["sentence_count"], 2)
-        self.assertTrue(validation["contains_uncalibrated_softmax_statement"])
-        self.assertEqual(validation["prohibited_score_descriptions"], [])
-        self.assertTrue(validation["passed"])
-        negated_terms = validate_response_text(
-            "Scores are not confidence values. They are not likelihood estimates or calibrated probabilities."
-        )
-        self.assertEqual(negated_terms["prohibited_score_descriptions"], [])
+    def test_optional_uncertainty_flag_is_not_invented(self):
+        self.assertNotIn("uncertainty_flag", validate_classifier_input(valid_prediction()))
 
-    def test_bleu_corpus_scores_and_multiple_references(self):
-        hypothesis = "the classifier output is uncertain"
-        scores = corpus_bleu(
-            [hypothesis],
-            [[hypothesis, "the output is uncertain"]],
-        )
-        self.assertEqual(
-            scores,
-            {"BLEU-1": 1.0, "BLEU-2": 1.0, "BLEU-3": 1.0, "BLEU-4": 1.0},
-        )
-        self.assertTrue(all(value is None for value in corpus_bleu([], []).values()))
-        self.assertEqual(corpus_bleu(["short"], [["a longer reference sentence"]])["BLEU-4"], 0.0)
+    def test_malformed_inputs_are_rejected(self):
+        cases = []
 
-    def test_bleu_cumulative_orders_smoothing_and_brevity_penalty(self):
-        scores = corpus_bleu(["a b x y"], [["a b c d"]])
-        self.assertAlmostEqual(scores["BLEU-1"], 0.5)
-        self.assertAlmostEqual(scores["BLEU-2"], math.sqrt(1 / 6))
-        self.assertAlmostEqual(scores["BLEU-3"], (1 / 24) ** (1 / 3))
-        self.assertAlmostEqual(scores["BLEU-4"], (1 / 96) ** 0.25)
+        missing_class = valid_prediction()
+        missing_class["scores"].pop("normal")
+        cases.append((missing_class, "exactly the three"))
 
-        short = corpus_bleu(["a b"], [["a b c"]])
-        self.assertAlmostEqual(short["BLEU-1"], math.exp(-0.5))
+        extra_class = valid_prediction()
+        extra_class["scores"]["diabetic_retinopathy"] = 0.0
+        cases.append((extra_class, "exactly the three"))
 
-    def test_bleu_clips_repeated_ngrams_to_maximum_reference_count(self):
-        scores = corpus_bleu(["a a a a"], [["a a", "a a a"]])
-        self.assertAlmostEqual(scores["BLEU-1"], 0.75)
+        nan_score = valid_prediction()
+        nan_score["scores"]["normal"] = float("nan")
+        cases.append((nan_score, "finite"))
 
-    def test_rouge_uses_best_reference_and_returns_f1(self):
-        hypothesis = "cataract ranks first but scores are uncertain"
-        scores = rouge_scores(
-            hypothesis,
-            ["unrelated words only", hypothesis],
-        )
-        self.assertEqual(scores, {"ROUGE-1": 1.0, "ROUGE-2": 1.0, "ROUGE-L": 1.0})
-        self.assertEqual(rouge_scores("", ["a reference"]), {
-            "ROUGE-1": 0.0, "ROUGE-2": 0.0, "ROUGE-L": 0.0
-        })
+        bool_score = valid_prediction()
+        bool_score["scores"]["cataract"] = True
+        cases.append((bool_score, "finite"))
 
-    def test_generate_explanation_sends_only_valid_structured_input_and_records_metadata(self):
-        response = {
-            "model": "medgemma1.5:4b",
-            "message": {"content": "The supplied glaucoma score ranks highest."},
-            "prompt_eval_count": 24,
-            "eval_count": 11,
-            "total_duration": 2_500_000_000,
-            "load_duration": 500_000_000,
-            "prompt_eval_duration": 200_000_000,
-            "eval_duration": 1_800_000_000,
+        out_of_range = valid_prediction()
+        out_of_range["scores"]["cataract"] = 1.4
+        cases.append((out_of_range, "finite"))
+
+        bad_sum = valid_prediction()
+        bad_sum["scores"]["cataract"] = 0.9
+        cases.append((bad_sum, "sum"))
+
+        bad_label = valid_prediction()
+        bad_label["predicted_class"] = "diabetic_retinopathy"
+        cases.append((bad_label, "cataract, glaucoma, or normal"))
+
+        bad_order = valid_prediction()
+        bad_order["class_order"] = ["normal", "glaucoma", "cataract"]
+        cases.append((bad_order, "Class order"))
+
+        missing_order = valid_prediction()
+        missing_order.pop("class_order")
+        cases.append((missing_order, "Class order"))
+
+        for value, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(BenchmarkInputError, message):
+                    validate_classifier_input(value)
+
+    def test_non_object_input_is_rejected(self):
+        for value in (None, "scores", [], 3):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(BenchmarkInputError, "object"):
+                    validate_classifier_input(value)
+
+    def test_scores_within_tolerance_sum_are_accepted(self):
+        near_one = {
+            "predicted_class": "normal",
+            "scores": {"cataract": 0.3, "glaucoma": 0.3, "normal": 0.4005},
+            "class_order": ["cataract", "glaucoma", "normal"],
         }
-        with patch("src.llm_evaluator._request_json", return_value=(response, 3.25)) as request:
-            result = generate_explanation(valid_prediction())
+        self.assertEqual(validate_classifier_input(near_one)["predicted_class"], "normal")
 
-        self.assertEqual(result["text"], response["message"]["content"])
-        payload = request.call_args.args[2]
-        self.assertEqual(payload["options"], GENERATION_OPTIONS)
-        self.assertEqual(
-            json.loads(payload["messages"][1]["content"].split("\n\n", 1)[1]),
-            valid_prediction(),
+
+class ScorePrecisionTests(unittest.TestCase):
+    def test_softmax_floats_are_reported_at_three_decimals(self):
+        quantized = quantize_scores(
+            {
+                "cataract": 0.5157204270362854,
+                "glaucoma": 0.47596389055252075,
+                "normal": 0.008315687999129295,
+            }
         )
-        self.assertNotIn("images", payload["messages"][1])
-        self.assertIn("class_order is the canonical", payload["messages"][0]["content"])
-        self.assertIn("at most 60 words", payload["messages"][0]["content"])
-        metadata = result["metadata"]
-        self.assertEqual(metadata["response_duration_seconds"], 3.25)
-        self.assertEqual(metadata["prompt_eval_count"], 24)
-        self.assertEqual(metadata["eval_count"], 11)
-        self.assertEqual(metadata["total_duration_seconds"], 2.5)
-        self.assertEqual(metadata["eval_duration_nanoseconds"], 1_800_000_000)
+        self.assertEqual(
+            quantized, {"cataract": 0.516, "glaucoma": 0.476, "normal": 0.008}
+        )
+        self.assertAlmostEqual(sum(quantized.values()), 1.0, places=9)
 
-    def test_optional_ollama_metadata_may_be_absent(self):
-        response = {"message": {"content": "A synthetic explanation."}}
-        with patch("src.llm_evaluator._request_json", return_value=(response, 0.5)):
-            metadata = generate_explanation(valid_prediction())["metadata"]
-        self.assertNotIn("prompt_eval_count", metadata)
-        self.assertNotIn("total_duration_seconds", metadata)
+    def test_existing_ties_and_ordering_are_preserved(self):
+        self.assertEqual(
+            quantize_scores({"cataract": 0.2, "glaucoma": 0.6, "normal": 0.2}),
+            {"cataract": 0.2, "glaucoma": 0.6, "normal": 0.2},
+        )
 
-    def test_invalid_input_never_calls_ollama(self):
-        invalid = valid_prediction()
-        invalid["scores"].pop("normal")
-        with patch("src.llm_evaluator._request_json") as request:
-            with self.assertRaises(BenchmarkInputError):
-                generate_explanation(invalid)
-        request.assert_not_called()
+    def test_precision_increases_when_rounding_would_break_a_comparison(self):
+        scores = {"cataract": 0.33335, "glaucoma": 0.33335, "normal": 0.3333}
+        self.assertEqual(quantize_scores(scores), scores)
 
-    def test_malformed_chat_response_and_transport_errors_are_explicit(self):
-        with patch(
-            "src.llm_evaluator._request_json",
-            return_value=({"message": "not an object"}, 0.1),
-        ):
-            with self.assertRaisesRegex(OllamaError, "structure"):
-                generate_explanation(valid_prediction())
+    def test_validation_reports_quantized_scores(self):
+        clean = validate_classifier_input(
+            {
+                "predicted_class": "cataract",
+                "scores": {
+                    "cataract": 0.5157204270362854,
+                    "glaucoma": 0.47596389055252075,
+                    "normal": 0.008315687999129295,
+                },
+                "class_order": ["cataract", "glaucoma", "normal"],
+            }
+        )
+        self.assertEqual(
+            clean["scores"], {"cataract": 0.516, "glaucoma": 0.476, "normal": 0.008}
+        )
+        self.assertEqual(SCORE_DECIMALS, 3)
 
+
+class TransportTests(unittest.TestCase):
+    def test_get_request_returns_decoded_body_and_duration(self):
+        body = json.dumps({"models": []}).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=MockResponse(body)):
+            result, duration = _request_json("http://localhost:11434/api/tags", 5)
+        self.assertEqual(result, {"models": []})
+        self.assertGreaterEqual(duration, 0.0)
+
+    def test_post_request_sends_json_payload(self):
+        body = json.dumps({"message": {"content": "ok"}}).encode("utf-8")
+        captured = {}
+
+        def fake_urlopen(request, timeout):
+            captured["data"] = request.data
+            captured["content_type"] = request.headers.get("Content-type")
+            captured["timeout"] = timeout
+            return MockResponse(body)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            result, _ = _request_json(
+                "http://localhost:11434/api/chat", 30, {"model": "medgemma1.5:4b"}
+            )
+
+        self.assertEqual(result["message"]["content"], "ok")
+        self.assertEqual(json.loads(captured["data"].decode("utf-8")), {
+            "model": "medgemma1.5:4b"
+        })
+        self.assertEqual(captured["content_type"], "application/json")
+        self.assertEqual(captured["timeout"], 30)
+
+    def test_http_error_reports_status_code_only(self):
         http_error = urllib.error.HTTPError(
             "http://localhost", 503, "internal text", {}, None
         )
@@ -217,6 +199,7 @@ class LlmEvaluatorTests(unittest.TestCase):
             with self.assertRaisesRegex(OllamaError, "503"):
                 _request_json("http://localhost", timeout=1)
 
+    def test_connection_failure_is_reported_as_unreachable(self):
         with patch(
             "urllib.request.urlopen",
             side_effect=urllib.error.URLError(ConnectionRefusedError()),
@@ -224,161 +207,111 @@ class LlmEvaluatorTests(unittest.TestCase):
             with self.assertRaisesRegex(OllamaError, "connect"):
                 _request_json("http://localhost", timeout=1)
 
-    def test_manual_review_aggregation_is_separate_and_counts_critical_failures(self):
-        empty_summary = summarize_manual_reviews([])
-        self.assertIsNone(empty_summary["unsupported_claims_by_severity"])
-        self.assertIsNone(empty_summary["critical_failures_by_type"])
+    def test_timeout_is_reported_distinctly(self):
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=urllib.error.URLError(TimeoutError("timed out")),
+        ):
+            with self.assertRaisesRegex(OllamaError, "timed out"):
+                _request_json("http://localhost", timeout=1)
 
-        review = {
-            "case_id": "pilot-1",
-            "criteria": {name: 2 for name in HUMAN_REVIEW_RUBRIC},
-            "unsupported_claims": [{"description": "extra assertion", "severity": "major"}],
-            "critical_failures": ["claims_image_inspection"],
-        }
-        summary = summarize_manual_reviews([review])
-        self.assertEqual(summary["reviewed_case_count"], 1)
-        self.assertEqual(summary["criterion_scores"]["faithfulness"]["mean"], 2)
-        self.assertEqual(summary["unsupported_claims_by_severity"]["major"], 1)
-        self.assertEqual(summary["critical_failures_by_type"]["claims_image_inspection"], 1)
+    def test_unreadable_and_unexpected_bodies_are_rejected(self):
+        with patch("urllib.request.urlopen", return_value=MockResponse(b"not json")):
+            with self.assertRaisesRegex(OllamaError, "unreadable"):
+                _request_json("http://localhost", timeout=1)
 
-    def test_run_saves_resumable_raw_outputs_and_separate_results(self):
-        benchmark = load_benchmark(
-            PROJECT_ROOT / "evaluation" / "archive" / "llm_benchmark.json"
-        )
-        data = {
-            "name": benchmark["name"],
-            "version": benchmark["version"],
-            "class_order": benchmark["class_order"],
-            "cases": [benchmark["cases"][0], benchmark["cases"][-1]],
-        }
+        with patch("urllib.request.urlopen", return_value=MockResponse(b"[1, 2]")):
+            with self.assertRaisesRegex(OllamaError, "structure"):
+                _request_json("http://localhost", timeout=1)
+
+
+class ModelDiscoveryTests(unittest.TestCase):
+    def test_present_model_returns_its_digest(self):
+        body = json.dumps(
+            {"models": [{"name": "medgemma1.5:4b", "digest": "sha256:abc"}]}
+        ).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=MockResponse(body)):
+            details = get_model_details()
+        self.assertEqual(details, {"model": "medgemma1.5:4b", "digest": "sha256:abc"})
+
+    def test_absent_digest_is_reported_as_none(self):
+        body = json.dumps({"models": [{"name": "medgemma1.5:4b"}]}).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=MockResponse(body)):
+            details = get_model_details()
+        self.assertIsNone(details["digest"])
+
+    def test_missing_model_names_the_pull_command(self):
+        body = json.dumps({"models": [{"name": "other:1b"}]}).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=MockResponse(body)):
+            with self.assertRaisesRegex(OllamaError, "not available locally"):
+                get_model_details()
+
+    def test_unexpected_model_list_is_rejected(self):
+        body = json.dumps({"models": "nope"}).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=MockResponse(body)):
+            with self.assertRaisesRegex(OllamaError, "model list"):
+                get_model_details()
+
+
+class RawLogTests(unittest.TestCase):
+    def test_append_and_read_round_trip_preserves_order(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            benchmark_path = root / "benchmark.json"
-            benchmark_path.write_text(json.dumps(data), encoding="utf-8")
-            raw_path = root / "raw.jsonl"
-            results_path = root / "results.json"
-            report_path = root / "report.md"
-            reviews_path = root / "reviews.json"
-            reviews_path.write_text('{"reviews": []}', encoding="utf-8")
-            calls = {"chat": 0}
-
-            def fake_urlopen(request, timeout):
-                if request.full_url.endswith("/api/tags"):
-                    response = {"models": [{"name": "medgemma1.5:4b", "digest": "test-digest"}]}
-                else:
-                    calls["chat"] += 1
-                    payload = json.loads(request.data.decode("utf-8"))
-                    self.assertEqual(payload["options"], GENERATION_OPTIONS)
-                    response = {
-                        "model": "medgemma1.5:4b",
-                        "message": {"content": "Cataract ranks highest; scores are uncalibrated."},
-                        "prompt_eval_count": 18,
-                        "eval_count": 9,
-                        "total_duration": 1_000_000_000,
-                    }
-                return MockResponse(json.dumps(response).encode("utf-8"))
-
-            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                results = run_evaluation(
-                    benchmark_path,
-                    raw_path,
-                    results_path,
-                    report_path,
-                    reviews_path,
-                    limit=1,
-                )
-                run_evaluation(
-                    benchmark_path,
-                    raw_path,
-                    results_path,
-                    report_path,
-                    reviews_path,
-                    limit=1,
-                )
-
-            self.assertEqual(calls["chat"], 1)
-            self.assertEqual(results["benchmark_case_count"], 2)
-            self.assertEqual(results["completed_case_count"], 1)
-            self.assertEqual(results["invalid_case_count"], 1)
-            self.assertEqual(results["human_review"]["reviewed_case_count"], 0)
-            self.assertIsNone(
-                results["human_review"]["unsupported_claims_by_severity"]
-            )
-            self.assertEqual(results["response_validation"]["response_count"], 1)
+            path = Path(temp_dir) / "nested" / "raw.jsonl"
+            _append_raw_record(path, {"case_id": "b", "value": 2})
+            _append_raw_record(path, {"case_id": "a", "value": 1})
+            records = _read_raw_records(path)
+            self.assertEqual([record["case_id"] for record in records], ["b", "a"])
             self.assertEqual(
-                results["response_validation"]["sentence_count_failure_case_ids"],
-                ["cat_dom_01"],
+                path.read_text(encoding="utf-8").splitlines()[0],
+                '{"case_id": "b", "value": 2}',
             )
-            self.assertEqual(
-                results["response_validation"]["missing_uncalibrated_statement_case_ids"],
-                ["cat_dom_01"],
-            )
-            self.assertNotIn(
-                "response_validation",
-                results["automatic_text_metrics"],
-            )
-            self.assertTrue(results_path.is_file())
-            self.assertTrue(report_path.is_file())
-            self.assertEqual(len(raw_path.read_text(encoding="utf-8").splitlines()), 1)
-            self.assertIn("not clinically approved", benchmark["description"].lower())
 
-    def test_run_stops_and_saves_progress_after_ollama_failure(self):
-        benchmark = load_benchmark(
-            PROJECT_ROOT / "evaluation" / "archive" / "llm_benchmark.json"
-        )
-        data = {
-            "name": benchmark["name"],
-            "version": benchmark["version"],
-            "class_order": benchmark["class_order"],
-            "cases": benchmark["cases"][:3],
-        }
+    def test_missing_log_reads_as_empty(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            benchmark_path = root / "benchmark.json"
-            benchmark_path.write_text(json.dumps(data), encoding="utf-8")
-            raw_path = root / "raw.jsonl"
-            results_path = root / "results.json"
-            report_path = root / "report.md"
-            reviews_path = root / "reviews.json"
-            reviews_path.write_text('{"reviews": []}', encoding="utf-8")
-            chat_calls = {"count": 0}
+            self.assertEqual(_read_raw_records(Path(temp_dir) / "absent.jsonl"), [])
 
-            def fake_urlopen(request, timeout):
-                if request.full_url.endswith("/api/tags"):
-                    response = {
-                        "models": [
-                            {"name": "medgemma1.5:4b", "digest": "test-digest"}
-                        ]
-                    }
-                    return MockResponse(json.dumps(response).encode("utf-8"))
-                chat_calls["count"] += 1
-                if chat_calls["count"] > 1:
-                    raise urllib.error.URLError(ConnectionRefusedError())
-                response = {
-                    "message": {
-                        "content": (
-                            "Cataract ranks highest. Scores are uncalibrated softmax "
-                            "outputs."
-                        )
-                    }
-                }
-                return MockResponse(json.dumps(response).encode("utf-8"))
+    def test_blank_lines_are_skipped_and_malformed_lines_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "raw.jsonl"
+            path.write_text('{"case_id": "a"}\n\n', encoding="utf-8")
+            self.assertEqual(len(_read_raw_records(path)), 1)
 
-            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                results = run_evaluation(
-                    benchmark_path,
-                    raw_path,
-                    results_path,
-                    report_path,
-                    reviews_path,
-                )
+            path.write_text('{"case_id": "a"}\nnot json\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "line 2"):
+                _read_raw_records(path)
 
-            self.assertEqual(chat_calls["count"], 2)
-            self.assertEqual(results["completed_case_count"], 1)
-            self.assertEqual(results["pending_valid_case_count"], 2)
-            self.assertTrue(results_path.is_file())
-            self.assertTrue(report_path.is_file())
-            self.assertEqual(len(raw_path.read_text(encoding="utf-8").splitlines()), 1)
+            path.write_text("[1, 2]\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not an object"):
+                _read_raw_records(path)
+
+    def test_atomic_write_leaves_no_temporary_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "out" / "results.json"
+            _atomic_write_json(path, {"ok": True, "nested": {"a": [1, 2]}})
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                {"ok": True, "nested": {"a": [1, 2]}},
+            )
+            self.assertEqual(
+                [item.name for item in path.parent.iterdir()], ["results.json"]
+            )
+
+    def test_json_bytes_is_stable_and_key_sorted(self):
+        first = _json_bytes({"b": 1, "a": 2})
+        second = _json_bytes({"a": 2, "b": 1})
+        self.assertEqual(first, second)
+        self.assertEqual(first, b'{"a":2,"b":1}')
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_generation_defaults_are_pinned_and_deterministic(self):
+        self.assertEqual(GENERATION_OPTIONS["temperature"], 0.2)
+        self.assertEqual(GENERATION_OPTIONS["seed"], 42)
+        self.assertEqual(GENERATION_OPTIONS["num_predict"], 1024)
+        self.assertEqual(GENERATION_OPTIONS["frequency_penalty"], 0.4)
+
+    def test_class_order_is_canonical(self):
+        self.assertEqual(CLASS_ORDER, ("cataract", "glaucoma", "normal"))
 
 
 if __name__ == "__main__":

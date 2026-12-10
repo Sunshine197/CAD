@@ -19,5 +19,8 @@ venv/
 .pytest_cache/
 .mypy_cache/
 
+# IDE-generated repository wiki and local agent cache
+/.qoder/
+
 # Local gallery contains original dataset images
 /evaluation/misclassification_gallery.png
