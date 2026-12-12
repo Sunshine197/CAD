@@ -847,6 +847,7 @@ def handle_analyze(image_path: Optional[str]) -> Tuple[Any, ...]:
 def handle_clear() -> Tuple[Any, ...]:
     view = initial_view()
     return (
+        None,  # uploaded image, so a finished image is cleared too
         None,
         view["predicted"],
         view["separation"],
@@ -950,7 +951,7 @@ def build_app(service: Optional[InferenceService] = None) -> "gr.Blocks":
         clear_button.click(
             handle_clear,
             inputs=[],
-            outputs=[last_analysis, *view_outputs],
+            outputs=[image, last_analysis, *view_outputs],
         )
         demo.load(handle_startup, outputs=[engine_status])
 

@@ -375,11 +375,12 @@ class ErrorHandlingTests(unittest.TestCase):
         self.assertIn("Analysis failed", outputs[1])
         self.assertIsNone(outputs[-1])
 
-    def test_clear_resets_all_outputs(self):
+    def test_clear_resets_outputs_and_removes_the_uploaded_image(self):
         outputs = app.handle_clear()
-        self.assertIsNone(outputs[0])
-        self.assertEqual(outputs[1], app.INITIAL_PREDICTED)
-        self.assertEqual(outputs[5], app.INITIAL_REPORT)
+        self.assertIsNone(outputs[0], "the uploaded image should be cleared")
+        self.assertIsNone(outputs[1])
+        self.assertEqual(outputs[2], app.INITIAL_PREDICTED)
+        self.assertEqual(outputs[6], app.INITIAL_REPORT)
         self.assertIsNone(outputs[-1])
 
 
