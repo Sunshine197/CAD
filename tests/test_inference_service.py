@@ -32,13 +32,25 @@ VALID_EXPLANATION = (
     "**Score Interpretation:** Glaucoma has a score of 0.6; cataract and "
     "normal each have scores of 0.2. The leading classes are clearly "
     "separated, with a top-two score gap of 0.4.\n"
-    "**Findings:** The structured output establishes the algorithmic class "
-    "and scores only; it does not establish retinal anatomy.\n"
-    "**Impression:** This is the glaucoma classification produced by the CAD "
-    "algorithm, not a confirmed clinical diagnosis.\n"
-    "**Limitations:** These are uncalibrated softmax scores, not calibrated "
-    "probabilities. No image was inspected, so no image findings or medical "
-    "diagnosis can be established."
+    "**Limitations:** The structured output establishes the algorithmic class "
+    "and scores only; it does not establish retinal anatomy. This is the "
+    "glaucoma classification produced by the CAD algorithm, not a confirmed "
+    "clinical diagnosis. These are uncalibrated softmax scores, not "
+    "calibrated probabilities. No image was inspected, so no image findings "
+    "or medical diagnosis can be established.\n"
+    "**Next Steps:** The suggestions below support a clinician's "
+    "interpretation of this output and describe the assessment a clinician may "
+    "consider before acting on the result.\n"
+    "**Recommended Clinical Assessment:** Measurement of intraocular pressure "
+    "and examination of the optic nerve head are appropriate, with visual field "
+    "testing when clinically indicated.\n"
+    "**Clinical Follow-up Considerations:** If the assessment supports the CAD "
+    "impression, further management should follow established clinical guidance "
+    "for that condition.\n"
+    "**Clinical Limitations:** A retinal fundus photograph alone cannot establish "
+    "glaucoma, which requires intraocular pressure measurement.\n"
+    "**References:** American Academy of Ophthalmology, Preferred Practice "
+    "Pattern: Primary Open-Angle Glaucoma; National Eye Institute: Glaucoma."
 )
 
 
@@ -60,6 +72,7 @@ class InferenceServiceTests(unittest.TestCase):
             ["glaucoma", "cataract", "normal"],
         )
         self.assertEqual(len(result["classifier"]["score_gaps"]), 2)
+        self.assertEqual(result["classifier"]["score_separation"], "clear")
         self.assertFalse(
             result["classifier"]["label_score_inconsistency"]["detected"]
         )
@@ -97,6 +110,24 @@ class InferenceServiceTests(unittest.TestCase):
         ).infer("synthetic.png")
         self.assertEqual(failed["error"]["code"], "inference_failed")
         self.assertNotIn("internal detail", json.dumps(failed))
+
+    def test_warm_up_reports_load_failures_instead_of_raising(self):
+        predictor = FakePredictor()
+        self.assertIsNone(InferenceService(predictor=predictor).warm_up())
+        for error, expected_code in (
+            (CheckpointNotFoundError("private path"), "checkpoint_unavailable"),
+            (IncompatibleCheckpointError("internal shape"), "checkpoint_incompatible"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with patch(
+                    "src.inference_service.EyeDiseasePredictor",
+                    side_effect=error,
+                ):
+                    failure = InferenceService().warm_up()
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure["status"], "failure")
+                self.assertEqual(failure["error"]["code"], expected_code)
+                self.assertNotIn(str(error), json.dumps(failure))
 
     def test_checkpoint_loading_errors_are_safe(self):
         for error, expected_code in (

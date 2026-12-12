@@ -40,6 +40,61 @@ def classifier_input(predicted_class="glaucoma", scores=None):
     }
 
 
+# Canonical Next Steps content for the hand-written fixtures.  The clinical
+# guidance itself is owned by src.clinical_guidance; these strings mirror what a
+# MedGemma draft looks like after it organises that supplied plan.
+_NEXT_STEPS_LEAD = (
+    "The suggestions below support a clinician's interpretation of this "
+    "output and describe the assessment a clinician may consider before acting "
+    "on the result."
+)
+_CLINICAL_FOLLOW_UP = (
+    "\n**Clinical Follow-up Considerations:** If the assessment supports the "
+    "CAD impression, further management should follow established clinical "
+    "guidance for that condition. If the assessment does not settle the "
+    "question, further investigation or a repeat capture may be needed before "
+    "the impression is relied on."
+)
+GLAUCOMA_NEXT_STEPS = (
+    _NEXT_STEPS_LEAD
+    + "\n**Recommended Clinical Assessment:** Measurement of intraocular "
+    "pressure and examination of the optic nerve head are appropriate, with "
+    "visual field testing when clinically indicated."
+    + _CLINICAL_FOLLOW_UP
+    + "\n**Clinical Limitations:** A retinal fundus photograph alone cannot "
+    "establish glaucoma, which requires intraocular pressure measurement, "
+    "optic nerve head assessment, and visual field testing."
+    "\n**References:** American Academy of Ophthalmology, Preferred Practice "
+    "Pattern: Primary Open-Angle Glaucoma; National Eye Institute: Glaucoma."
+)
+GLAUCOMA_DIFFERENTIAL_NEXT_STEPS = (
+    _NEXT_STEPS_LEAD
+    + "\n**Recommended Clinical Assessment:** Measurement of intraocular "
+    "pressure and examination of the optic nerve head are appropriate, with "
+    "visual field testing when clinically indicated."
+    + "\n**Differential Considerations:** The classifier gave cataract a "
+    "closely competing score, so the leading result should not be read in "
+    "isolation, and cataract should not be treated as a confirmed finding."
+    + _CLINICAL_FOLLOW_UP
+    + "\n**Clinical Limitations:** A retinal fundus photograph alone cannot "
+    "establish glaucoma, which requires intraocular pressure measurement, "
+    "optic nerve head assessment, and visual field testing."
+    "\n**References:** American Academy of Ophthalmology, Preferred Practice "
+    "Pattern: Primary Open-Angle Glaucoma; National Eye Institute: Glaucoma."
+)
+CATARACT_NEXT_STEPS = (
+    _NEXT_STEPS_LEAD
+    + "\n**Recommended Clinical Assessment:** Measurement of visual acuity and "
+    "a slit-lamp examination of the anterior segment and lens are appropriate."
+    + _CLINICAL_FOLLOW_UP
+    + "\n**Clinical Limitations:** A retinal fundus photograph records the "
+    "posterior segment rather than the natural lens, so this output cannot "
+    "confirm a cataract."
+    "\n**References:** American Academy of Ophthalmology, Preferred Practice "
+    "Pattern: Cataract/Anterior Segment; National Eye Institute: Cataract."
+)
+
+
 def valid_report():
     return (
         "**CAD Result:** The classifier-generated class is glaucoma.\n"
@@ -47,13 +102,14 @@ def valid_report():
         "cataract (0.2) and normal (0.2) are tied below it. The scores rank "
         "glaucoma above both, with a top-two score gap of 0.4; the leading "
         "classes are clearly separated.\n"
-        "**Findings:** The structured output establishes the algorithmic class "
-        "and scores only; it does not establish retinal anatomy.\n"
-        "**Impression:** This is the glaucoma classification produced by the CAD "
-        "algorithm, not a confirmed clinical diagnosis.\n"
-        "**Limitations:** These are uncalibrated softmax scores, not calibrated "
-        "probabilities. No image was inspected, so no image findings or medical "
-        "diagnosis can be established."
+        "**Limitations:** The structured output establishes the algorithmic "
+        "class and scores only; it does not establish retinal anatomy. This is "
+        "the glaucoma classification produced by the CAD algorithm, not a "
+        "confirmed clinical diagnosis. These are uncalibrated softmax scores, "
+        "not calibrated probabilities. No image was inspected, so no image "
+        "findings or medical diagnosis can be established.\n"
+        "**Next Steps:** "
+        + GLAUCOMA_NEXT_STEPS
     )
 
 
@@ -64,16 +120,15 @@ def alternate_valid_report():
         "### Score Interpretation\n"
         "Glaucoma (0.6) ranks ahead of cataract (0.2) and normal (0.2), with "
         "a 0.4 score gap; the leading scores are clearly separated.\n"
-        "### Findings\n"
-        "Only the structured classification output is available; it provides "
-        "no direct retinal-image observations.\n"
-        "### Impression\n"
-        "The result is an algorithm-generated glaucoma classification and does "
-        "not establish a diagnosis.\n"
         "### Limitations\n"
-        "The scores are uncalibrated softmax outputs and are not calibrated "
-        "probabilities. The model did not inspect the image, so no clinical "
-        "diagnosis can be confirmed."
+        "Only the structured classification output is available; it provides "
+        "no direct retinal-image observations. The result is an "
+        "algorithm-generated glaucoma classification and does not establish a "
+        "diagnosis. The scores are uncalibrated softmax outputs and are not "
+        "calibrated probabilities. The model did not inspect the image, so no "
+        "clinical diagnosis can be confirmed.\n"
+        "### Next Steps\n"
+        + GLAUCOMA_NEXT_STEPS
     )
 
 
@@ -82,13 +137,13 @@ def concise_valid_report():
         "**CAD Result:** The supplied CAD classification is glaucoma.\n"
         "**Score Interpretation:** Glaucoma ranks above cataract and normal, "
         "which have equal lower scores; the leading score is distinctly higher.\n"
-        "**Findings:** The structured output contains class scores only and "
-        "does not establish any retinal anatomy.\n"
-        "**Impression:** This is an algorithm-generated glaucoma result, not "
-        "a clinical diagnosis.\n"
-        "**Limitations:** The scores are uncalibrated and should not be read "
-        "as probabilities. No image was provided to the model, so it made no "
-        "image-based observations."
+        "**Limitations:** The structured output contains class scores only and "
+        "does not establish any retinal anatomy. This is an algorithm-generated "
+        "glaucoma result, not a clinical diagnosis. The scores are uncalibrated "
+        "and should not be read as probabilities. No image was provided to the "
+        "model, so it made no image-based observations.\n"
+        "**Next Steps:** "
+        + GLAUCOMA_NEXT_STEPS
     )
 
 
@@ -96,14 +151,16 @@ def close_scores_report():
     return (
         "**CAD Result:** The supplied classification is glaucoma.\n"
         "**Score Interpretation:** Scores rank glaucoma (0.4) above "
-        "cataract (0.31) and normal (0.29); the top scores are similar.\n"
-        "**Findings:** The structured output establishes only the algorithmic "
-        "classification and scores, not retinal anatomy.\n"
-        "**Impression:** This is an algorithm-generated result rather than a "
-        "confirmed diagnosis.\n"
-        "**Limitations:** The scores are uncalibrated softmax outputs and are "
-        "not calibrated probabilities. No image was inspected, so no image "
-        "findings or diagnosis can be established."
+        "cataract (0.31) and normal (0.29); the top scores are similar, so the "
+        "result is uncertain.\n"
+        "**Limitations:** The structured output establishes only the algorithmic "
+        "classification and scores, not retinal anatomy. This is an "
+        "algorithm-generated result rather than a confirmed diagnosis. The "
+        "scores are uncalibrated softmax outputs and are not calibrated "
+        "probabilities. No image was inspected, so no image findings or "
+        "diagnosis can be established.\n"
+        "**Next Steps:** "
+        + GLAUCOMA_DIFFERENTIAL_NEXT_STEPS
     )
 
 
@@ -114,9 +171,8 @@ class BriefExplanationTests(unittest.TestCase):
             (
                 "CAD Result",
                 "Score Interpretation",
-                "Findings",
-                "Impression",
                 "Limitations",
+                "Next Steps",
             ),
             start=1,
         ):
@@ -133,14 +189,13 @@ class BriefExplanationTests(unittest.TestCase):
             [
                 "CAD Result",
                 "Score Interpretation",
-                "Findings",
-                "Impression",
                 "Limitations",
+                "Next Steps",
             ],
         )
         self.assertTrue(validation["accepted"], validation["flags"])
 
-    def test_reports_allow_original_wording_and_require_the_five_sections(self):
+    def test_reports_allow_original_wording_and_require_the_four_sections(self):
         summary = build_factual_summary(classifier_input())
         for report in (
             valid_report(),
@@ -155,9 +210,8 @@ class BriefExplanationTests(unittest.TestCase):
                     [
                         "CAD Result",
                         "Score Interpretation",
-                        "Findings",
-                        "Impression",
                         "Limitations",
+                        "Next Steps",
                     ],
                 )
         self.assertNotEqual(valid_report(), alternate_valid_report())
@@ -237,13 +291,14 @@ class BriefExplanationTests(unittest.TestCase):
             report = (
                 "**CAD Result:** The predicted classification is cataract.\n"
                 f"**Score Interpretation:** {score_interpretation}\n"
-                "**Findings:** The structured classifier output provides "
-                "scores only and no direct retinal observations.\n"
-                "**Impression:** This is an algorithm-generated classification, "
-                "not a confirmed clinical diagnosis.\n"
-                "**Limitations:** The scores are uncalibrated softmax outputs, "
-                "not calibrated probabilities. No image was inspected, so no "
-                "image findings or diagnosis can be established."
+                "**Limitations:** The structured classifier output provides "
+                "scores only and no direct retinal observations. This is an "
+                "algorithm-generated classification, not a confirmed clinical "
+                "diagnosis. The scores are uncalibrated softmax outputs and "
+                "are not calibrated probabilities. No image was inspected, so "
+                "no image findings or diagnosis can be established.\n"
+                "**Next Steps:** "
+                + CATARACT_NEXT_STEPS
             )
             with self.subTest(score_interpretation=score_interpretation):
                 validation = validate_brief_explanation(report, summary)
@@ -273,7 +328,8 @@ class BriefExplanationTests(unittest.TestCase):
         fallback = render_brief_fallback(summary)
         validation = validate_brief_explanation(fallback, summary)
         self.assertTrue(validation["accepted"], validation["flags"])
-        self.assertEqual(len(validation["section_order"]), 5)
+        self.assertEqual(len(validation["section_order"]), 4)
+        self.assertEqual(validation["section_order"][-1], "Next Steps")
 
     def test_ollama_receives_system_prompt_and_separate_structured_user_input(self):
         value = classifier_input()
@@ -339,6 +395,13 @@ class BriefExplanationTests(unittest.TestCase):
             },
         )
         self.assertTrue(structured_input["classifier_limitations"])
+        # The competing class is exposed directly so the model never has to
+        # recompute the ranking to name it in the differential.
+        self.assertEqual(structured_input["runner_up_class"], "cataract")
+        # The citable sources stay available, but the prepared examination list
+        # is withheld so the model proposes its own next steps.
+        self.assertTrue(structured_input["reference_sources"])
+        self.assertNotIn("clinical_guidance", structured_input)
         self.assertEqual(payload["options"], BRIEF_GENERATION_OPTIONS)
         self.assertEqual(
             BRIEF_GENERATION_OPTIONS["temperature"],
@@ -547,7 +610,7 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
     """Tests for Phase 1: thought-trace stripping, retry logic, and attempt selection."""
 
     # ------------------------------------------------------------------
-    # a) First attempt accepted, retry rejected — first attempt must win.
+    # a) First attempt accepted, retry rejected â€” first attempt must win.
     # ------------------------------------------------------------------
     def test_first_attempt_accepted_retry_not_triggered(self):
         """When the first attempt passes validation no retry should be issued."""
@@ -578,7 +641,7 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_first_attempt_rejected_on_factual_failure_retry_accepted(self):
         """A factual failure on attempt 1 triggers a retry; retry wins if accepted."""
-        # First response: invented finding — genuine factual/safety failure.
+        # First response: invented finding â€” genuine factual/safety failure.
         bad_response = {
             "model": "medgemma1.5:4b",
             "message": {
@@ -653,7 +716,7 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         """When both fail but the retry has fewer and less severe flags it wins."""
         summary = build_factual_summary(classifier_input())
 
-        # Attempt 1: structural failure — many severe flags.
+        # Attempt 1: structural failure â€” many severe flags.
         structural_text = "The classifier predicted glaucoma. No further information."
         # Attempt 2: only a wording-only prohibited-phrase flag.
         wording_only_text = valid_report().replace(
@@ -680,7 +743,7 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         self.assertEqual(selected["attempt_number"], 2)
 
     # ------------------------------------------------------------------
-    # e) Thought trace followed by a valid report — trace is stripped.
+    # e) Thought trace followed by a valid report â€” trace is stripped.
     # ------------------------------------------------------------------
     def test_thought_trace_followed_by_valid_report_is_stripped(self):
         """_strip_leading_thought_trace must remove the preamble and return the
@@ -696,13 +759,13 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         self.assertTrue(was_stripped)
         self.assertEqual(raw_out, raw)              # raw is preserved unchanged
         self.assertEqual(cleaned, valid_report())   # clean text starts at heading
-        # Validate the cleaned text — it should pass.
+        # Validate the cleaned text â€” it should pass.
         summary = build_factual_summary(classifier_input())
         v = validate_brief_explanation(cleaned, summary)
         self.assertTrue(v["accepted"], v["flags"])
 
     # ------------------------------------------------------------------
-    # f) Truncated thought trace without a following report heading — no strip.
+    # f) Truncated thought trace without a following report heading â€” no strip.
     # ------------------------------------------------------------------
     def test_truncated_thought_trace_without_report_heading_is_not_stripped(self):
         """When no valid section heading follows the thought trace, do not strip,
@@ -752,7 +815,7 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         ) as request:
             result = generate_brief_explanation(classifier_input())
 
-        # Only one request should have been made — no retry.
+        # Only one request should have been made â€” no retry.
         self.assertEqual(request.call_count, 1)
         self.assertFalse(result["retry_attempted"])
         self.assertEqual(result["status"], "rejected")
@@ -1047,7 +1110,7 @@ class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
         return structured_user_input(user_content), payload
 
     def test_prompt_version_and_instructions_are_pinned(self):
-        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-cad-report-v5")
+        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-cad-report-v25")
         _, payload = self._capture_user_json(classifier_input())
         system_prompt = payload["messages"][0]["content"]
         user_prompt = payload["messages"][1]["content"]
@@ -1058,9 +1121,58 @@ class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
         self.assertIn("three decimal places", system_prompt)
         self.assertIn("never answer with JSON", system_prompt)
         self.assertIn("Write every section exactly once", system_prompt)
-        self.assertIn("do not restate any score in this section", system_prompt)
+        self.assertIn("Every sentence must appear only once", system_prompt)
+        self.assertIn(
+            "Do not mention any score, gap, ranking, or separation in this section",
+            system_prompt,
+        )
+        self.assertIn("plain, non-technical language", system_prompt)
+        self.assertIn(
+            "should not be interpreted as confirmed probabilities", system_prompt
+        )
+        self.assertIn("Never use statistical jargon", system_prompt)
+        self.assertIn("and that the result is therefore **uncertain**", system_prompt)
+        self.assertIn("**moderate separation** (or a **moderate margin**)", system_prompt)
         self.assertIn("CAD Result:", system_prompt)
         self.assertIn("Limitations:", system_prompt)
+        self.assertIn("Next Steps:", system_prompt)
+        self.assertIn("what are the next steps?", system_prompt)
+        self.assertIn("four sections in this exact order", system_prompt)
+        for subheading in (
+            "Recommended Clinical Assessment",
+            "Differential Considerations",
+            "Clinical Follow-up Considerations",
+            "Clinical Limitations",
+            "References",
+        ):
+            self.assertIn(subheading, system_prompt)
+        self.assertIn("reference_sources", system_prompt)
+        self.assertIn("Propose those next steps yourself", system_prompt)
+        # `close` and `near_even_distribution` describe different things; the report
+        # must not turn a close top two into a near-even distribution.
+        self.assertIn("compares only the leading pair", system_prompt)
+        self.assertIn(
+            "describes the spread across every class", system_prompt
+        )
+        self.assertIn("unless `near_even_distribution` is `true`", system_prompt)
+        # The differential must add new clinical content, not restate the scores.
+        self.assertIn("the distinguishing examinations would be", system_prompt)
+        self.assertIn(
+            "the shape is a constraint, not wording to copy", system_prompt
+        )
+        # The renderer keys styling on the bold label form.
+        self.assertIn("write every label in bold with the colon inside it", system_prompt)
+        self.assertIn(
+            "with no digits at all and without the words close", system_prompt
+        )
+        self.assertIn("required whenever `score_separation` is", system_prompt)
+        self.assertIn(
+            "none of those examinations may repeat one already named", system_prompt
+        )
+        self.assertIn("Do not argue why `runner_up_class` is plausible", system_prompt)
+        self.assertNotIn("patient factors", system_prompt)
+        self.assertIn("reference_sources", user_prompt)
+        self.assertIn("no prepared recommendation list", user_prompt)
         self.assertIn("score_separation", user_prompt)
         self.assertIn("do not return JSON or YAML", user_prompt)
         self.assertTrue(

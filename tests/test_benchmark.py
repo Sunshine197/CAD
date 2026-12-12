@@ -5,7 +5,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src import benchmark
-from src.llm_brief import BRIEF_PROMPT_VERSION, BRIEF_VALIDATION_VERSION
+from src.llm_brief import (
+    BRIEF_PROMPT_VERSION,
+    BRIEF_VALIDATION_VERSION,
+    render_brief_fallback,
+    validate_brief_explanation,
+)
+from src.llm_hardening import build_factual_summary
 
 VALID_REPORT = (
     "**CAD Result:** The classifier-generated predicted class is glaucoma.\n"
@@ -18,7 +24,20 @@ VALID_REPORT = (
     "glaucoma; it is not a confirmed clinical diagnosis.\n"
     "**Limitations:** Scores are uncalibrated softmax outputs, not calibrated "
     "probabilities. No image was inspected, so no image findings or medical "
-    "diagnosis can be established."
+    "diagnosis can be established.\n"
+    "**Next Steps:** The suggestions below support a clinician's "
+    "interpretation of this output and describe the assessment a clinician may "
+    "consider before acting on the result.\n"
+    "**Recommended Clinical Assessment:** Measurement of intraocular pressure "
+    "and examination of the optic nerve head are appropriate, with visual field "
+    "testing when clinically indicated.\n"
+    "**Clinical Follow-up Considerations:** If the assessment supports the CAD "
+    "impression, further management should follow established clinical guidance "
+    "for that condition.\n"
+    "**Clinical Limitations:** A retinal fundus photograph alone cannot establish "
+    "glaucoma, which requires intraocular pressure measurement.\n"
+    "**References:** American Academy of Ophthalmology, Preferred Practice "
+    "Pattern: Primary Open-Angle Glaucoma; National Eye Institute: Glaucoma."
 )
 
 
@@ -337,6 +356,22 @@ class ResultsAggregationTests(unittest.TestCase):
                 2,
             )
             self.assertTrue(report_path.read_text(encoding="utf-8").startswith("#"))
+
+
+class DeterministicFallbackCoverageTests(unittest.TestCase):
+    def test_fallback_is_valid_for_every_committed_benchmark_case(self):
+        """The deterministic fallback must be acceptable for the whole sample, not
+        just for one hand-written case: it is what users see when generation fails.
+        """
+        cases = benchmark.load_cases()
+        self.assertGreater(len(cases), 1)
+        for case in cases:
+            with self.subTest(case=case["case_id"]):
+                summary = build_factual_summary(case["classifier_input"])
+                validation = validate_brief_explanation(
+                    render_brief_fallback(summary), summary
+                )
+                self.assertTrue(validation["accepted"], validation["flags"])
 
 
 class BlockedRunTests(unittest.TestCase):

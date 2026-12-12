@@ -84,17 +84,10 @@ class InferenceService:
             self._predictor = EyeDiseasePredictor(self._checkpoint_path)
         return self._predictor
 
-    def infer(
-        self,
-        image_path: Union[str, Path],
-        use_llm: Optional[bool] = None,
-    ) -> Dict[str, Any]:
-        """Classify one image and optionally explain its label without exposing its path."""
-        if not isinstance(image_path, (str, Path)) or not str(image_path).strip():
-            return _failure("invalid_image", "The image could not be processed.")
-
+    def _load_predictor_failure(self) -> Optional[Dict[str, Any]]:
+        """Load the classifier, returning a failure result instead of raising."""
         try:
-            predictor = self._get_predictor()
+            self._get_predictor()
         except CheckpointNotFoundError:
             return _failure(
                 "checkpoint_unavailable",
@@ -115,6 +108,29 @@ class InferenceService:
                 "classifier_unavailable",
                 "The classifier could not be loaded.",
             )
+        return None
+
+    def warm_up(self) -> Optional[Dict[str, Any]]:
+        """Load the classifier ahead of the first request.
+
+        Returns ``None`` when the classifier is ready, or the same failure
+        result ``infer`` would return if it cannot be loaded.
+        """
+        return self._load_predictor_failure()
+
+    def infer(
+        self,
+        image_path: Union[str, Path],
+        use_llm: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Classify one image and optionally explain its label without exposing its path."""
+        if not isinstance(image_path, (str, Path)) or not str(image_path).strip():
+            return _failure("invalid_image", "The image could not be processed.")
+
+        load_failure = self._load_predictor_failure()
+        if load_failure is not None:
+            return load_failure
+        predictor = self._get_predictor()
 
         try:
             prediction = predictor.predict(image_path)
@@ -147,6 +163,7 @@ class InferenceService:
             "top_two_score_gap": factual_summary["top_two_score_gap"],
             "score_gaps": factual_summary["score_gaps"],
             "score_range": factual_summary["score_range"],
+            "score_separation": factual_summary["score_separation"],
             "uncertainty": {
                 "close_scores": factual_summary["close_scores"],
                 "near_even_distribution": factual_summary[

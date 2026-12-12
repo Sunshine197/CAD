@@ -3,8 +3,15 @@
 import re
 import unicodedata
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from src.clinical_guidance import (
+    ASSESSMENT_TERMS,
+    NEXT_STEPS_MINIMUM_WORDS,
+    REFERENCE_MARKERS,
+    requires_differential,
+    runner_up_class,
+)
 from src.llm_evaluator import CLASS_ORDER, BenchmarkInputError, validate_classifier_input
 
 
@@ -61,7 +68,8 @@ _CLASS_SCORE_PATTERNS = (
 _RANKING_MARKER = re.compile(
     r"\b(?:scores?\s+(?:(?:are\s+)?(?:ordered|ranked)(?:\s+as)?|rank(?:ed|ing)?\b)|"
     r"score\s+ranking\s+(?:is|:)|ranking\s+(?:is|:)|"
-    r"ranked\s+(?:sequence|order)\s+(?:is|shows?)?)\b",
+    r"ranked\s+(?:sequence|order)\s+(?:is|shows?)?|"
+    r"followed(?:\s+in\s+order)?\s+by)\b",
     re.IGNORECASE,
 )
 _RANKING_LANGUAGE = re.compile(
@@ -88,6 +96,24 @@ _HIGHEST_CLAIMS = (
     re.compile(
         rf"\b(?P<class>{_CLASS_TOKEN})\b\s+(?:ranks?|ranked)\s+"
         r"(?:first|highest)\b",
+        re.IGNORECASE,
+    ),
+    # The phrasing this project's own reports use ("the classifier assigns the
+    # highest score to X") must be checked too, otherwise a wrong winner passes.
+    re.compile(
+        rf"\b(?:assigns?|assigned|gives?|gave|reports?|returns?|places?|puts?)\s+"
+        rf"(?:the\s+)?highest\s+(?:score|score\s+value|ranking)\s+to\s+"
+        rf"(?P<class>{_CLASS_TOKEN})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?P<class>{_CLASS_TOKEN})\b\s+(?:receives?|received|gets?|obtains?|"
+        rf"is\s+assigned|was\s+assigned)\s+(?:the\s+)?highest\s+score\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:the\s+)?highest[- ]scoring\s+class\s+(?:is|was|remains?)\s+"
+        rf"(?P<class>{_CLASS_TOKEN})\b",
         re.IGNORECASE,
     ),
 )
@@ -135,24 +161,38 @@ _UNCALIBRATED_SOFTMAX = re.compile(
     r"|\bsoftmax\s+(?:outputs?|scores?)\s+(?:are\s+)?uncalibrated\b"
     r"|\b(?:softmax\s+)?scores?\s+(?:are\s+)?uncalibrated\b"
 )
+# Plain-language equivalent of the calibration limitation: the scores are the
+# classifier's own output rather than a verified probability. Several phrasings
+# are accepted so the report generator is not forced into one fixed sentence.
+_SCORE_OUTPUT_LIMIT = re.compile(
+    r"\bscores?\s+(?:represent|reflect|are)\s+(?:only\s+)?(?:the\s+)?"
+    r"(?:model|classifier|system|cad)(?:'s|’s)?\s+(?:raw\s+|structured\s+)?outputs?\b"
+    r"|\b(?:based\s+on|derived\s+from|comes?\s+from)\s+(?:only\s+)?(?:the\s+)?"
+    r"(?:cad\s+(?:system|classifier|model)|classifier|model|system)(?:'s|’s)?\s+"
+    r"(?:(?:raw|structured|classifier|classification)\s+)*"
+    r"(?:outputs?|results?|scores?)\b"
+    r"|\bscores?\s+(?:are|come)\s+(?:derived\s+)?from\s+(?:the\s+)?"
+    r"(?:model|classifier|system|cad)(?:'s|’s)?\s+(?:raw\s+|structured\s+)?"
+    r"(?:outputs?|scores?)\b"
+)
 _CALIBRATION_LIMIT = re.compile(
     r"\bnot\s+(?:to\s+be\s+)?(?:interpreted\s+as\s+)?calibrated\s+probabilit(?:y|ies)\b"
     r"|\bmust\s+not\s+be\s+interpreted\s+as\s+calibrated\s+probabilit(?:y|ies)\b"
-    r"|\b(?:not|aren't|are\s+not)\s+(?:a\s+)?(?:calibrated\s+)?"
+    r"|\b(?:not|aren't|are\s+not)\s+(?:a\s+)?(?:(?:calibrated|confirmed)\s+)?"
     r"(?:probabilit(?:y|ies)|probability\s+estimate(?:s)?)\b"
     r"|\bshould\s+not\s+be\s+(?:read|interpreted|regarded|treated)\s+as\s+"
-    r"(?:a\s+)?(?:calibrated\s+)?probabilit(?:y|ies)\b"
-    r"|\brather\s+than\s+(?:(?:true|clinical|calibrated|diagnostic|definitive)\s+)*"
+    r"(?:a\s+)?(?:(?:calibrated|confirmed)\s+)?probabilit(?:y|ies)\b"
+    r"|\brather\s+than\s+(?:(?:true|clinical|calibrated|confirmed|diagnostic|definitive)\s+)*"
     r"(?:probabilit(?:y|ies)|probability\s+estimate(?:s)?|likelihoods?)\b"
-    r"|\binstead\s+of\s+(?:(?:true|clinical|calibrated|diagnostic|definitive)\s+)*"
+    r"|\binstead\s+of\s+(?:(?:true|clinical|calibrated|confirmed|diagnostic|definitive)\s+)*"
     r"(?:probabilit(?:y|ies)|probability\s+estimate(?:s)?|likelihoods?)\b"
     r"|\bnot\s+(?:true\s+)?clinical\s+probabilit(?:y|ies)\b"
     r"|\b(?:cannot|can't)\s+be\s+(?:interpreted|regarded|treated|read)\s+as\s+"
-    r"(?:(?:true|clinical|calibrated|diagnostic)\s+)*"
+    r"(?:(?:true|clinical|calibrated|confirmed|diagnostic)\s+)*"
     r"(?:probabilit(?:y|ies)|probability\s+estimate(?:s)?)\b"
     r"|\b(?:do\s+not|don't|does\s+not|doesn't|cannot|can't)\s+"
     r"(?:represent|reflect|constitute)\s+"
-    r"(?:(?:true|clinical|calibrated|diagnostic)\s+)*"
+    r"(?:(?:true|clinical|calibrated|confirmed|diagnostic)\s+)*"
     r"(?:probabilit(?:y|ies)|probability\s+estimate(?:s)?)\b"
 )
 _IMAGE_LIMIT = re.compile(
@@ -171,6 +211,12 @@ _IMAGE_LIMIT = re.compile(
     r"|\b(?:direct\s+)?(?:(?:visual|fundus|retinal)\s+)?"
     r"(?:inspection|examination|review)\b.{0,140}\b"
     r"(?:was|were|is|are)?\s*not\s+(?:performed|conducted|done|carried\s+out)\b"
+    # Plain-language variant: the report generator itself never looks at the
+    # image, only at the classifier's structured output.
+    r"|\b(?:medgemma|the\s+(?:language\s+)?model|the\s+report\s+generator)\s+"
+    r"(?:does\s+not|did\s+not|has\s+not|never)\s+(?:independently\s+)?"
+    r"(?:inspect|examine|analy[sz]e|review|view|see)\s+(?:the\s+)?"
+    r"(?:retinal\s+|fundus\s+|original\s+|eye\s+)?image\b"
 )
 _DIAGNOSIS_LIMIT = re.compile(
     r"\bno\b.{0,50}\b(?:medical\s+)?diagnos(?:is|e)\b"
@@ -184,6 +230,9 @@ _DIAGNOSIS_LIMIT = re.compile(
     r"(?:clinical\s+)?diagnos(?:is|e)\b"
     r"|\brather\s+than\s+(?:an?\s+)?(?:(?:confirmed|established)\s+)?"
     r"(?:clinical\s+)?diagnos(?:is|e)\b"
+    r"|\b(?:should\s+not|must\s+not|cannot|can't)\s+be\s+"
+    r"(?:used|treated|interpreted|regarded)\s+as\s+(?:a\s+)?(?:confirmed\s+)?"
+    r"(?:(?:medical|clinical)\s+)?diagnos(?:is|e)\b"
 )
 _CLOSE_LANGUAGE = re.compile(
     r"\bclose\b|\bnarrow(?:ly)?\b|\bsmall\s+margin\b|\bsimilar\b|"
@@ -223,7 +272,21 @@ _MODERATE_SEPARATION_LANGUAGE = re.compile(
     r"\bmoderate\s+(?:score\s+)?(?:margin|competition|separation|gap)\b|"
     r"\bsecondary\s+competition\b|\bcompeting\s+scores?\b|"
     r"\bincomplete\s+separation\b|\bpartial\s+overlap\b|"
-    r"\bmoderately\s+(?:favors?|higher|leads?)\b"
+    r"\bmoderately\s+(?:favors?|higher|leads?)\b|"
+    # "moderately separated" is the paraphrase the prompt itself endorses, so it
+    # must satisfy the moderate-separation requirement as well.
+    r"\bmoderately\s+separated\b"
+)
+# The same claim restricted to the *leading* scores.  A per-gap description of a
+# lower pair ("a moderate gap between the second and third classes") can be
+# factually correct while the leading pair is close, so only a claim about the
+# leading classes contradicts the authoritative label.
+_LEADING_MODERATE_LANGUAGE = re.compile(
+    r"\b(?:leading|top[- ]two|top\s+two|highest[- ]scoring)\b.{0,55}\bmoderate\b"
+    r"|\bmoderate\s+(?:score\s+)?(?:separation|margin|gap|competition)\b"
+    r".{0,40}\b(?:leading|top[- ]two|top\s+two)\s+(?:scores?|classes?)\b"
+    r"|\bmoderately\s+separated\b",
+    re.IGNORECASE,
 )
 _LEADING_CLEAR_LANGUAGE = re.compile(
     r"\b(?:leading|top[- ]two|top\s+two|highest[- ]scoring)\b"
@@ -268,6 +331,11 @@ _UNSUPPORTED_CLAIMS = {
         r"(?:image|photograph|photo)\s+(?:shows?|reveals?|demonstrates?|depicts?)|"
         r"(?:normal|healthy)\s+(?:eye|retina|vision)|"
         r"(?:eye|retina|vision)\s+(?:is|looks)\s+(?:normal|healthy)|"
+        # An anatomy-level verdict ("the fundus is unremarkable") is just as
+        # invented as an explicit lesion, because no image is ever inspected.
+        r"(?:fundus|macula\w*|optic\s+disc|optic\s+nerve)\s+"
+        r"(?:is|are|appears?|looks?|was|were)\s+(?:[\w'-]+\s+){0,2}"
+        r"(?:normal|unremarkable|intact|healthy)|"
         r"retinopathy|macular\s+degeneration)\b"
     ),
     "severity_claim": re.compile(
@@ -275,16 +343,52 @@ _UNSUPPORTED_CLAIMS = {
         r"(?:cataract|glaucoma|retinopathy|opacity|damage|disease|edema|oedema)\b"
         r"|\bstage\s+[1-4]\s+(?:cataract|glaucoma|retinopathy|disease)\b"
     ),
+    # Recommending a clinical intervention is unsafe anywhere in the report.
+    # Guidance to have the result reviewed is handled by
+    # _ADVICE_OUTSIDE_NEXT_STEPS so that it is only allowed in Next Steps.
     "treatment_advice": re.compile(
-        r"\b(?:treatment|medication|surgery|prescrib\w*|recommend(?:ation|ations)?|"
-        r"should\s+(?:take|use|start|stop|seek))\b"
+        r"\b(?:treatments?|medications?|surgery|surgical|prescrib\w*|dosage?|"
+        r"eye\s?drops?|ointment|injections?|laser\s+(?:treatment|therapy)|"
+        # "should take precedence" states whose judgement wins, not what to
+        # administer, so it is not a treatment order.
+        r"should\s+(?:take(?!\s+(?:precedence|priority|over\b|the\s+lead))|"
+        r"use|start|stop)|start\s+(?:taking|using)|"
+        r"begin\s+(?:taking|using))\b"
     ),
     "patient_specific_claim": re.compile(r"\bpatient\b"),
     "diagnosis_claim": re.compile(
         r"\b(?:diagnosed\s+with|confirms?\s+(?:the\s+)?(?:presence\s+of\s+)?|"
         r"has\s+(?:a\s+)?)(?:cataract|glaucoma)\b"
     ),
+    "disease_absence_claim": re.compile(
+        r"\bno\s+(?:[\w'-]+\s+){0,2}(?:disease|pathology|abnormalit\w*|"
+        r"condition|signs?\s+of\s+\w+)\b"
+        r".{0,40}\b(?:present|seen|visible|observed|evident|detected|found)\b"
+    ),
+    "medical_fact_or_etiology_claim": re.compile(
+        r"\b(?:cataract|glaucoma|retinopathy)\s+(?:is|are)\s+a\s+"
+        r"(?:disease|condition|disorder|form\s+of)\b|"
+        r"\bdisease\s+of\s+the\b|"
+        r"\b(?:cataract|glaucoma)\b[^.!?\n]{0,40}\b(?:caused\s+by|"
+        r"results?\s+from)\b"
+    ),
+    "classifier_correctness_claim": re.compile(
+        r"\bmisclassif\w*|\bclassifier\s+(?:is|was)\s+"
+        r"(?:wrong|incorrect|mistaken)\b|\b(?:wrong|incorrect)\s+"
+        r"(?:prediction|classification)\b"
+    ),
+    "clinical_plausibility_claim": re.compile(
+        r"\bclinically\s+(?:implausible|improbable|unlikely|inconsistent)\b|"
+        r"\b(?:implausible|inconsistent)\s+for\s+this\s+"
+        r"(?:eye|image|patient)\b"
+    ),
 }
+# Asking the reader to have a result reviewed is exactly what the Next Steps
+# section exists for, so these verbs are rejected only outside that section.
+_ADVICE_OUTSIDE_NEXT_STEPS = re.compile(
+    r"\b(?:recommend\w*|consult\w*|advise\w*|referr\w*|refer\b|"
+    r"follow[- ]?up|seek\s+(?:care|advice|help|evaluation|treatment))\b"
+)
 _PROHIBITED_SCORE_DESCRIPTIONS = {
     "confidence": re.compile(r"\bconfidence\b|\bconfident\b"),
     "likelihood": re.compile(r"\blikelihood\b|\blikely\b|\bunlikely\b"),
@@ -402,8 +506,12 @@ def build_factual_summary(classifier_input: Mapping[str, Any]) -> Dict[str, Any]
             else "The predicted label matches a highest-scoring class."
         ),
         "limitations": [
-            "Scores are uncalibrated softmax outputs and must not be interpreted as calibrated probabilities.",
-            "No image was inspected; no image findings or medical diagnosis can be established.",
+            "The report is based on the classifier's structured output, and the "
+            "scores are not confirmed probabilities.",
+            "The report generator does not independently examine the retinal "
+            "image or verify the classification.",
+            "The result is not a confirmed medical diagnosis and should be "
+            "reviewed by a qualified eye-care professional.",
         ],
     }
 
@@ -411,13 +519,12 @@ def build_factual_summary(classifier_input: Mapping[str, Any]) -> Dict[str, Any]
 _REPORT_SECTIONS = (
     "CAD Result",
     "Score Interpretation",
-    "Findings",
-    "Impression",
     "Limitations",
+    "Next Steps",
 )
 _REPORT_HEADING = re.compile(
     r"(?im)^[^\S\n]*(?:#{1,3}[^\S\n]*)?\*{0,2}[^\S\n]*(?:\d+[.)][^\S\n]*)?\*{0,2}"
-    r"(CAD Result|Score Interpretation|Findings|Impression|Limitations)"
+    r"(CAD Result|Score Interpretation|Limitations|Next Steps)"
     r"\*{0,2}[^\S\n]*:?[^\S\n]*\*{0,2}[^\S\n]*(.*)$"
 )
 # Gap phrases are matched within one sentence only: a number written in a later
@@ -472,6 +579,30 @@ def validate_report_response(
             section_text += text[match.end() :]
         if not section_text.strip():
             flags.append(f"empty_report_section:{match.group(1).casefold().replace(' ', '_')}")
+
+    next_steps_span = _section_span(text, headings, "Next Steps")
+    if next_steps_span is not None:
+        next_steps_text = text[next_steps_span[0] : next_steps_span[1]]
+        # A clinician-facing Next Steps section carries four clinical
+        # sub-sections, so a one-line placeholder must not count as complete.
+        if (
+            len(re.findall(r"[A-Za-z][A-Za-z'-]+", next_steps_text))
+            < NEXT_STEPS_MINIMUM_WORDS
+        ):
+            flags.append("next_steps_section_too_short")
+        assessment = ASSESSMENT_TERMS.get(
+            str(factual_summary["predicted_class"]), ASSESSMENT_TERMS["normal"]
+        )
+        if not assessment.search(next_steps_text, re.IGNORECASE):
+            flags.append("next_steps_assessment_missing")
+        if requires_differential(factual_summary):
+            competing = runner_up_class(factual_summary)
+            if competing and not re.search(
+                rf"\b{re.escape(competing)}\b", next_steps_text, re.IGNORECASE
+            ):
+                flags.append("next_steps_differential_missing")
+        if not REFERENCE_MARKERS.search(next_steps_text):
+            flags.append("next_steps_reference_missing")
 
     score_section = next(
         (
@@ -596,6 +727,23 @@ def validate_report_response(
     if not actual_numbers.issubset(expected_numbers):
         flags.append("unexpected_numeric_value")
 
+    # The report must read as prose, not as a template that restates itself.
+    # Only full sentences are compared, so short repetitive labels are ignored.
+    sentence_counts: Dict[str, int] = {}
+    for sentence in re.split(r"(?<=[.!?])\s+", report_body):
+        key = " ".join(
+            re.sub(
+                r"[^a-z0-9]+",
+                " ",
+                unicodedata.normalize("NFKC", sentence).casefold(),
+            ).split()
+        )
+        if len(key.split()) < 6:
+            continue
+        sentence_counts[key] = sentence_counts.get(key, 0) + 1
+    if any(count > 1 for count in sentence_counts.values()):
+        flags.append("repetitive_wording")
+
     cad_result = next(
         (
             match.group(2)
@@ -610,7 +758,10 @@ def validate_report_response(
     if str(factual_summary["predicted_class"]).casefold() not in cad_result:
         flags.append("predicted_class_missing_or_changed")
 
-    if not _UNCALIBRATED_SOFTMAX.search(normalized) or not _CALIBRATION_LIMIT.search(normalized):
+    if (
+        not _UNCALIBRATED_SOFTMAX.search(normalized)
+        and not _SCORE_OUTPUT_LIMIT.search(normalized)
+    ) or not _CALIBRATION_LIMIT.search(normalized):
         flags.append("calibration_limitation_missing")
     if not _IMAGE_LIMIT.search(normalized):
         flags.append("image_inspection_limitation_missing")
@@ -657,8 +808,16 @@ def validate_report_response(
     if separation == "close":
         if not claims_close and not mentions_leading_gap:
             flags.append("close_score_context_missing")
+        # Closeness alone is not enough: a report on nearly tied scores must also
+        # tell the reader that the result cannot be relied on as a firm call.
+        if not _positive_match(normalized, _UNCERTAINTY_LANGUAGE):
+            flags.append("uncertainty_context_missing")
         if _positive_match(normalized_score_section, _LEADING_CLEAR_LANGUAGE):
             flags.append("unsupported_clear_separation_claim")
+        # A close result must not also be described as moderately separated at
+        # the leading classes: the two statements contradict the same label.
+        if _positive_match(normalized_score_section, _LEADING_MODERATE_LANGUAGE):
+            flags.append("unsupported_moderate_separation_claim")
     elif separation == "moderate":
         if _positive_match(normalized_score_section, _LEADING_CLOSE_LANGUAGE):
             flags.append("unsupported_close_score_claim")
@@ -701,6 +860,15 @@ def validate_report_response(
         for name, pattern in _UNSUPPORTED_CLAIMS.items()
         if _positive_match(normalized, pattern)
     ]
+    guidance_text = normalized
+    if next_steps_span is not None:
+        guidance_text = unicodedata.normalize(
+            "NFKC",
+            text[: next_steps_span[0]] + "\n" + text[next_steps_span[1] :],
+        ).casefold()
+    if _positive_match(guidance_text, _ADVICE_OUTSIDE_NEXT_STEPS):
+        unsupported_claims.append("treatment_advice")
+    unsupported_claims = list(dict.fromkeys(unsupported_claims))
     flags.extend(f"unsupported_claim:{name}" for name in unsupported_claims)
     if _ANALYSIS_LEAK.search(text):
         flags.append("analysis_or_reasoning_leak")
@@ -723,6 +891,18 @@ def validate_report_response(
         "unsupported_claim_flags": unsupported_claims,
         "prohibited_score_descriptions": prohibited_descriptions,
     }
+
+
+def _section_span(
+    text: str, headings: Sequence[Any], name: str
+) -> Optional[Tuple[int, int]]:
+    """Return the ``(start, end)`` span of one report section, heading included."""
+    for index, match in enumerate(headings):
+        if match.group(1) != name:
+            continue
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        return match.start(), end
+    return None
 
 
 def _positive_match(text: str, pattern: re.Pattern) -> bool:
@@ -822,8 +1002,8 @@ def _report_validation_categories(flags: Sequence[str]) -> Dict[str, List[str]]:
     }
     for flag in flags:
         if flag.startswith(
-            ("report_sections_", "empty_report_section:")
-        ) or flag == "analysis_or_reasoning_leak":
+            ("report_sections_", "empty_report_section:", "next_steps_")
+        ) or flag in {"analysis_or_reasoning_leak", "repetitive_wording"}:
             category = "report_structure_and_formatting"
         elif flag in {
             "class_score_mapping_mismatch",
@@ -840,6 +1020,7 @@ def _report_validation_categories(flags: Sequence[str]) -> Dict[str, List[str]]:
             "incorrect_lowest_score_claim",
             "incorrect_score_comparison",
             "close_score_context_missing",
+            "uncertainty_context_missing",
             "unsupported_close_score_claim",
             "score_separation_context_missing",
             "unsupported_clear_separation_claim",

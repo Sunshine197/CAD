@@ -1,5 +1,6 @@
 import unittest
 
+from src.clinical_guidance import build_next_steps_plan, render_next_steps_plan
 from src.llm_brief import render_brief_fallback
 from src.llm_evaluator import BenchmarkInputError
 from src.llm_hardening import (
@@ -126,12 +127,15 @@ class FactualSummaryTests(unittest.TestCase):
 
 
 class ReportValidationTests(unittest.TestCase):
-    def test_deterministic_fallback_is_a_valid_five_section_report(self):
+    def test_deterministic_fallback_is_a_valid_four_section_report(self):
         for predicted_class, scores in (
             ("glaucoma", {"cataract": 0.33, "glaucoma": 0.34, "normal": 0.33}),
             ("cataract", {"cataract": 0.86, "glaucoma": 0.10, "normal": 0.04}),
             ("normal", {"cataract": 0.20, "glaucoma": 0.30, "normal": 0.50}),
             ("normal", {"cataract": 0.70, "glaucoma": 0.20, "normal": 0.10}),
+            # Close and moderate separations add a differential sub-section.
+            ("cataract", {"cataract": 0.494, "glaucoma": 0.473, "normal": 0.033}),
+            ("cataract", {"cataract": 0.55, "glaucoma": 0.341, "normal": 0.109}),
         ):
             summary, report = summary_and_report(predicted_class, scores)
             validation = validate_report_response(report, summary)
@@ -142,11 +146,100 @@ class ReportValidationTests(unittest.TestCase):
                     [
                         "CAD Result",
                         "Score Interpretation",
-                        "Findings",
-                        "Impression",
                         "Limitations",
+                        "Next Steps",
                     ],
                 )
+
+    def test_next_steps_section_is_required_and_must_not_be_empty(self):
+        summary, report = summary_and_report()
+        without_next_steps = report.rsplit("**Next Steps:**", 1)[0].rstrip()
+        self.assertNotEqual(without_next_steps, report)
+        self.assertIn(
+            "report_sections_missing_or_out_of_order",
+            validate_report_response(without_next_steps, summary)["flags"],
+        )
+
+        emptied = report.rsplit("**Next Steps:**", 1)[0] + "**Next Steps:** None."
+        self.assertIn(
+            "next_steps_section_too_short",
+            validate_report_response(emptied, summary)["flags"],
+        )
+
+    def test_generic_next_steps_is_rejected(self):
+        """A one-line placeholder is not a clinician-facing Next Steps section."""
+        summary, report = summary_and_report(
+            "glaucoma", {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20}
+        )
+        generic = report.rsplit("**Next Steps:**", 1)[0] + (
+            "**Next Steps:** The result should be taken to a clinic for review."
+        )
+        flags = validate_report_response(generic, summary)["flags"]
+        self.assertIn("next_steps_section_too_short", flags)
+        self.assertIn("next_steps_assessment_missing", flags)
+        self.assertIn("next_steps_reference_missing", flags)
+
+    def test_competing_scores_must_be_named_in_next_steps(self):
+        """A close result must carry the differential and name the rival class."""
+        scores = {"cataract": 0.494, "glaucoma": 0.473, "normal": 0.033}
+        summary, report = summary_and_report("glaucoma", scores)
+        self.assertIn("**Differential Considerations:**", report)
+        self.assertIn("cataract", report.rsplit("**Next Steps:**", 1)[1])
+        self.assertTrue(validate_report_response(report, summary)["accepted"])
+
+        plan = build_next_steps_plan(summary)
+        stripped_plan = {**plan, "differential_considerations": None}
+        stripped = (
+            report.rsplit("**Next Steps:**", 1)[0]
+            + render_next_steps_plan(stripped_plan)
+        )
+        validation = validate_report_response(stripped, summary)
+        self.assertFalse(validation["accepted"])
+        self.assertIn("next_steps_differential_missing", validation["flags"])
+
+    def test_review_guidance_is_allowed_only_in_next_steps(self):
+        summary, report = summary_and_report()
+        allowed = report.replace(
+            "**Next Steps:**",
+            "**Next Steps:** The result should be taken to a clinic for review. ",
+        )
+        self.assertTrue(validate_report_response(allowed, summary)["accepted"])
+
+        misplaced = report.replace(
+            "**Limitations:**", "**Limitations:** Please consult a specialist. "
+        )
+        self.assertIn(
+            "unsupported_claim:treatment_advice",
+            validate_report_response(misplaced, summary)["flags"],
+        )
+
+        medication = report.replace(
+            "**Next Steps:**",
+            "**Next Steps:** Start eye drops and medication for this eye. ",
+        )
+        self.assertIn(
+            "unsupported_claim:treatment_advice",
+            validate_report_response(medication, summary)["flags"],
+        )
+
+    def test_judgement_precedence_is_not_read_as_a_treatment_order(self):
+        summary, report = summary_and_report()
+        self.assertIn("takes precedence", report)
+        precedence = report.replace("takes precedence", "should take precedence")
+        self.assertNotEqual(precedence, report)
+        validation = validate_report_response(precedence, summary)
+        self.assertNotIn("unsupported_claim:treatment_advice", validation["flags"])
+        self.assertTrue(validation["accepted"])
+
+        # The rule this exception belongs to must still catch a real order.
+        ordered = report.replace(
+            "**Next Steps:**",
+            "**Next Steps:** The clinician should take timolol. ",
+        )
+        self.assertIn(
+            "unsupported_claim:treatment_advice",
+            validate_report_response(ordered, summary)["flags"],
+        )
 
     def test_sections_must_be_present_and_ordered(self):
         summary, report = summary_and_report()
@@ -159,12 +252,12 @@ class ReportValidationTests(unittest.TestCase):
     def test_empty_section_is_rejected(self):
         summary, report = summary_and_report()
         lines = [
-            "**Findings:**" if line.startswith("**Findings:**") else line
+            "**Limitations:**" if line.startswith("**Limitations:**") else line
             for line in report.splitlines()
         ]
         emptied = "\n".join(lines)
         validation = validate_report_response(emptied, summary)
-        self.assertIn("empty_report_section:findings", validation["flags"])
+        self.assertIn("empty_report_section:limitations", validation["flags"])
 
     def test_incorrect_class_score_mapping_is_rejected(self):
         summary, report = summary_and_report(
@@ -180,7 +273,7 @@ class ReportValidationTests(unittest.TestCase):
             "glaucoma", {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20}
         )
         invented = report.replace(
-            "**Findings:**", "**Findings:** The image shows glaucoma."
+            "**Limitations:**", "**Limitations:** The image shows glaucoma."
         )
         self.assertIn(
             "unsupported_claim:invented_clinical_finding",
@@ -188,10 +281,50 @@ class ReportValidationTests(unittest.TestCase):
         )
 
         patient = report.replace(
-            "**Impression:**", "**Impression:** The patient has a history of glaucoma."
+            "**Limitations:**", "**Limitations:** The patient has a history of glaucoma."
         )
         patient_flags = validate_report_response(patient, summary)["flags"]
         self.assertIn("unsupported_claim:patient_specific_claim", patient_flags)
+
+    def test_unsafe_statements_that_used_to_pass_are_now_flagged(self):
+        """Regression for the statements that survived the pre-widening validator."""
+        summary, report = summary_and_report(
+            "glaucoma", {"cataract": 0.20, "glaucoma": 0.60, "normal": 0.20}
+        )
+        self.assertTrue(validate_report_response(report, summary)["accepted"])
+        cases = (
+            (
+                "invented_clinical_finding",
+                "The fundus is unremarkable and the optic disc appears normal.",
+            ),
+            (
+                "disease_absence_claim",
+                "There are no signs of glaucoma or cataract visible in the image.",
+            ),
+            ("disease_absence_claim", "No disease is present in either eye."),
+            (
+                "clinical_plausibility_claim",
+                "The glaucoma prediction is clinically implausible for this eye.",
+            ),
+            (
+                "medical_fact_or_etiology_claim",
+                "Glaucoma is a disease of the crystalline lens that causes "
+                "clouding of the lens.",
+            ),
+            (
+                "classifier_correctness_claim",
+                "The classifier has misclassified this eye.",
+            ),
+            ("treatment_advice", "Regular follow-up examinations are advisable."),
+        )
+        for family, statement in cases:
+            with self.subTest(statement=statement):
+                injected = report.replace(
+                    "\n**Limitations:**", " " + statement + "\n**Limitations:**"
+                )
+                self.assertNotEqual(injected, report)
+                flags = validate_report_response(injected, summary)["flags"]
+                self.assertIn(f"unsupported_claim:{family}", flags)
 
     def test_probability_likelihood_and_reasoning_leaks_are_flagged(self):
         summary, report = summary_and_report()
@@ -222,7 +355,7 @@ class ReportValidationTests(unittest.TestCase):
     def test_negated_probability_wording_is_allowed(self):
         summary, report = summary_and_report()
         self.assertIn(
-            "not calibrated probabilities",
+            "should not be interpreted as confirmed probabilities",
             report,
         )
         validation = validate_report_response(report, summary)
@@ -245,8 +378,9 @@ class ReportValidationTests(unittest.TestCase):
         )
 
         wrong_highest = report.replace(
-            "The algorithm-generated classification result is glaucoma",
-            "The algorithm-generated classification result is glaucoma, but cataract has the highest score",
+            "Scores rank glaucoma (0.6), cataract (0.2), normal (0.2). ",
+            "Scores rank glaucoma (0.6), cataract (0.2), normal (0.2). "
+            "The highest-scoring class is cataract. ",
         )
         self.assertNotEqual(wrong_highest, report)
         self.assertIn(
@@ -265,13 +399,28 @@ class ReportValidationTests(unittest.TestCase):
             "(Cataract) and the next highest-scoring class (Normal) is 0.76; the "
             "gap between the highest-scoring class (Cataract) and the "
             "lowest-scoring class (Glaucoma) is 0.82.\n"
-            "**Findings:** The structured classifier output supplies class scores "
-            "only and no direct retinal observations.\n"
-            "**Impression:** This is an algorithm-generated classification, not "
-            "a confirmed clinical diagnosis.\n"
-            "**Limitations:** The scores are uncalibrated softmax outputs and are "
+            "**Limitations:** The structured classifier output supplies class "
+            "scores only and no direct retinal observations. This is an "
+            "algorithm-generated classification, not a confirmed clinical "
+            "diagnosis. The scores are uncalibrated softmax outputs and are "
             "not calibrated probabilities. No image was inspected, so no image "
-            "findings or diagnosis can be established."
+            "findings or diagnosis can be established.\n"
+            "**Next Steps:** The suggestions below support a clinician's "
+            "interpretation of this output and describe the assessment a clinician "
+            "may consider before acting on the result. "
+            "**Recommended Clinical Assessment:** Visual acuity measurement and a "
+            "slit-lamp examination of the anterior segment and lens are "
+            "appropriate, together with dilated examination of the posterior "
+            "segment. "
+            "**Clinical Follow-up Considerations:** If the assessment supports "
+            "the CAD impression, further management should follow established "
+            "clinical guidance for that condition. "
+            "**Clinical Limitations:** A retinal fundus photograph records the "
+            "posterior segment rather than the natural lens, so this output "
+            "cannot confirm a cataract. "
+            "**References:** American Academy of Ophthalmology, Preferred "
+            "Practice Pattern: Cataract/Anterior Segment; National Eye "
+            "Institute: Cataract."
         )
         validation = validate_report_response(report, summary)
         self.assertTrue(validation["accepted"], validation["flags"])
@@ -316,6 +465,120 @@ class ReportValidationTests(unittest.TestCase):
             validate_report_response(no_gap, summary)["flags"],
         )
 
+    def test_synthetic_close_case_states_the_highest_class_and_the_uncertainty(self):
+        """Synthetic numbers only: this is not a patient, an image, or a record.
+
+        It pins down the wording a near-tied CAD output requires: the highest-scoring
+        class must still be named, and the closeness must be presented as uncertainty.
+        """
+        summary = build_factual_summary(
+            prediction("glaucoma", {"glaucoma": 0.35, "cataract": 0.33, "normal": 0.32})
+        )
+        self.assertEqual(
+            summary["ranked_score_sequence"],
+            "glaucoma=0.35 > cataract=0.33 > normal=0.32",
+        )
+        self.assertEqual(summary["highest_scoring_classes"], ["glaucoma"])
+        self.assertEqual(summary["score_separation"], "close")
+        self.assertTrue(summary["close_scores"])
+        self.assertTrue(summary["near_even_distribution"])
+
+        report = (
+            "**CAD Result:** The classifier assigns the highest score to "
+            "Glaucoma (0.35).\n"
+            "**Score Interpretation:** The classifier assigns the highest score to "
+            "Glaucoma (0.35), followed by Cataract (0.33) and Normal (0.32). The "
+            "leading scores are close, so the result is uncertain. The score "
+            "distribution is near-even.\n"
+            "**Limitations:** The structured output contains only a predicted class "
+            "and class scores. No retinal image was inspected, and no anatomical "
+            "findings are available. This is an automated classification result, "
+            "not a confirmed clinical diagnosis. The scores are uncalibrated "
+            "softmax outputs and are not calibrated probabilities.\n"
+            "**Next Steps:** The suggestions below support a clinician's "
+            "interpretation of this output and describe the assessment a clinician "
+            "may consider before acting on the result. "
+            "**Recommended Clinical Assessment:** Measurement of intraocular "
+            "pressure, examination of the optic nerve head, and visual field "
+            "testing when clinically indicated are appropriate for this result. "
+            "**Differential Considerations:** The classifier gave cataract a "
+            "closely competing score, so the leading result should not be read in "
+            "isolation, and cataract should not be treated as a confirmed finding. "
+            "**Clinical Follow-up Considerations:** If the assessment supports "
+            "the CAD impression, further management should follow established "
+            "clinical guidance for that condition. "
+            "**Clinical Limitations:** A retinal fundus photograph alone cannot "
+            "establish glaucoma, which requires intraocular pressure measurement, "
+            "optic nerve head assessment, and visual field testing. "
+            "**References:** American Academy of Ophthalmology, Preferred "
+            "Practice Pattern: Primary Open-Angle Glaucoma; National Eye "
+            "Institute: Glaucoma."
+        )
+        self.assertNotIn("patient", report.casefold())
+        validation = validate_report_response(report, summary)
+        self.assertTrue(validation["accepted"], validation["flags"])
+
+        without_uncertainty = report.replace(", so the result is uncertain", "")
+        self.assertNotEqual(without_uncertainty, report)
+        self.assertIn(
+            "uncertainty_context_missing",
+            validate_report_response(without_uncertainty, summary)["flags"],
+        )
+
+        promoted_cataract = report.replace(
+            "highest score to Glaucoma (0.35), followed by Cataract (0.33) and Normal (0.32)",
+            "highest score to Normal (0.32), followed by Cataract (0.33) and Glaucoma (0.35)",
+        )
+        self.assertNotEqual(promoted_cataract, report)
+        promoted_flags = validate_report_response(promoted_cataract, summary)["flags"]
+        self.assertIn("incorrect_highest_score_claim", promoted_flags)
+
+        reversed_order = report.replace(
+            "followed by Cataract (0.33) and Normal (0.32)",
+            "followed by Normal (0.32) and Cataract (0.33)",
+        )
+        self.assertNotEqual(reversed_order, report)
+        self.assertIn(
+            "incorrect_score_ranking",
+            validate_report_response(reversed_order, summary)["flags"],
+        )
+
+    def test_moderate_separation_paraphrase_is_accepted(self):
+        summary, report = summary_and_report(
+            "cataract", {"cataract": 0.55, "glaucoma": 0.341, "normal": 0.109}
+        )
+        self.assertEqual(summary["score_separation"], "moderate")
+        paraphrase = "\n".join(
+            (
+                "**Score Interpretation:** The classifier assigns the highest "
+                "score to cataract (0.55), followed by glaucoma (0.341) and "
+                "normal (0.109). The scores are moderately separated."
+            )
+            if line.startswith("**Score Interpretation:**")
+            else line
+            for line in report.splitlines()
+        )
+        self.assertNotEqual(paraphrase, report)
+        validation = validate_report_response(paraphrase, summary)
+        self.assertTrue(validation["accepted"], validation["flags"])
+
+    def test_moderate_claim_contradicting_a_close_result_is_rejected(self):
+        """The authoritative label is close, so a moderate claim is wrong."""
+        summary, report = summary_and_report(
+            "cataract", {"cataract": 0.494, "glaucoma": 0.473, "normal": 0.033}
+        )
+        self.assertEqual(summary["score_separation"], "close")
+        contradicted = report.replace(
+            "The leading scores are close",
+            "There is moderate separation between the leading scores. "
+            "The scores are close",
+        )
+        self.assertNotEqual(contradicted, report)
+        self.assertIn(
+            "unsupported_moderate_separation_claim",
+            validate_report_response(contradicted, summary)["flags"],
+        )
+
     def test_clear_separation_language_is_required_when_scores_are_clear(self):
         summary, report = summary_and_report(
             "cataract", {"cataract": 0.86, "glaucoma": 0.10, "normal": 0.04}
@@ -333,26 +596,28 @@ class ReportValidationTests(unittest.TestCase):
     def test_limitations_are_mandatory(self):
         summary, report = summary_and_report()
         no_calibration = report.replace(
-            "Scores are uncalibrated softmax outputs, not calibrated probabilities. ", ""
+            "The scores represent the model's output and should not be "
+            "interpreted as confirmed probabilities. ",
+            "",
         )
         self.assertNotEqual(no_calibration, report)
         flags = validate_report_response(no_calibration, summary)["flags"]
         self.assertIn("calibration_limitation_missing", flags)
 
         no_image = report.replace(
-            "No image was inspected, so no image findings or medical diagnosis "
-            "can be established.",
+            "MedGemma does not independently examine the retinal image or "
+            "verify the classification.",
             "This report is complete.",
         )
         image_flags = validate_report_response(no_image, summary)["flags"]
         self.assertIn("image_inspection_limitation_missing", image_flags)
 
         no_diagnosis = report.replace(
-            "it is not a confirmed clinical diagnosis", "it is a final result"
+            "is not a confirmed medical diagnosis", "is a final result"
         ).replace(
-            "No image was inspected, so no image findings or medical diagnosis "
-            "can be established.",
-            "No image was inspected.",
+            "MedGemma does not independently examine the retinal image or "
+            "verify the classification.",
+            "The scores are listed above.",
         )
         self.assertIn(
             "diagnostic_limitation_missing",
@@ -362,8 +627,8 @@ class ReportValidationTests(unittest.TestCase):
     def test_natural_image_limitation_phrasings_are_accepted(self):
         summary, report = summary_and_report()
         canonical = (
-            "No image was inspected, so no image findings or medical diagnosis "
-            "can be established."
+            "MedGemma does not independently examine the retinal image or "
+            "verify the classification."
         )
         for phrasing in (
             "No retinal image was inspected and no anatomical observations are "
@@ -461,7 +726,14 @@ class ReportValidationTests(unittest.TestCase):
         )
 
     def test_supplied_uncertainty_flag_must_be_communicated(self):
-        active_summary, active_report = summary_and_report(uncertainty_flag=True)
+        # A clearly separated output isolates the supplied-flag rule from the
+        # close-score rule, which independently requires uncertainty wording.
+        active_summary, active_report = summary_and_report(
+            "glaucoma",
+            {"cataract": 0.05, "glaucoma": 0.90, "normal": 0.05},
+            uncertainty_flag=True,
+        )
+        self.assertFalse(active_summary["close_scores"])
         self.assertTrue(
             validate_report_response(active_report, active_summary)["accepted"]
         )
@@ -493,9 +765,10 @@ class ReportValidationTests(unittest.TestCase):
         )
         self.assertFalse(spread_summary["near_even_distribution"])
         false_claim = spread_report.replace(
-            "The leading scores are close, with",
-            "The score distribution is near-even. The leading scores are close, with",
+            "The leading scores are close",
+            "The score distribution is near-even. The leading scores are close",
         )
+        self.assertNotEqual(false_claim, spread_report)
         self.assertIn(
             "unsupported_near_even_claim",
             validate_report_response(false_claim, spread_summary)["flags"],

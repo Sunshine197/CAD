@@ -467,14 +467,43 @@ def build_results(
         "criterion": (
             "A case is accepted only when the deterministic validator reports zero flags. "
             "Scores, ranking, gaps, and separation language must match the CAD output "
-            "exactly; the five sections must appear in order; and the report must carry "
-            "the calibration, image, and diagnostic limitations. No human-written "
-            "answer key and no text-similarity metric is involved."
+            "exactly; close scores must also be described as uncertain; the four sections "
+            "must appear in order; and the report must carry the calibration, image, and "
+            "diagnostic limitations. No human-written answer key and no text-similarity "
+            "metric is involved."
+        ),
+        "scope": (
+            "Every figure below is deterministic validator acceptance (conformance), not "
+            "clinical accuracy and not overall report quality. The validator checks report "
+            "structure, numerical fidelity to the CAD output, required separation and "
+            "uncertainty wording, and a closed set of unsupported-claim patterns. It does "
+            "not judge relevance, clarity, completeness, or clinical usefulness, so an "
+            "accepted report can still be thin or unhelpful, and a rejected report can "
+            "still be sound."
+        ),
+        "sampling": (
+            "Cases are not a random sample of the held-out split. The predictions of that "
+            "split are partitioned into nine buckets (three predicted classes by three "
+            "score-separation bands: close, moderate, clear), and up to eight cases are "
+            "drawn per bucket with a fixed seed of 42. Buckets holding eight cases or fewer "
+            "are used in full, so those buckets are a census rather than a sample. Most "
+            "held-out predictions are clearly separated, so close and moderate cases are "
+            "strongly over-represented compared with their natural frequency: this is a "
+            "stratified stress sample of the hard cases, not a population estimate."
+        ),
+        "tuning_scope": (
+            "The prompt and the validator were developed and tuned on this same sample: the "
+            "uncertainty requirement, the sentence-bounded gap parsing, and the "
+            "unsupported-claim patterns were added in response to failures observed in "
+            "these cases. No held-out prompt-development split exists, so the acceptance "
+            "rate is an upper bound measured on the tuning sample, not an unbiased estimate "
+            "of behaviour on unseen data."
         ),
         "limitations": [
             "Cases are drawn from the held-out test split of the training archive, not from a clinical cohort.",
             "The classifier emits no uncertainty flag and its argmax always equals the predicted label, so the uncertainty-flag and label-score-conflict branches are covered by unit tests rather than by this benchmark.",
             "Acceptance measures faithfulness to the supplied CAD output, not the clinical correctness of the classifier.",
+            "The validator matches patterns from a closed list: clinically wrong statements that use unfamiliar wording can still pass, so acceptance is not evidence of medical correctness.",
         ],
     }
 
@@ -485,7 +514,7 @@ def render_report(results: Mapping[str, Any], records: Sequence[Mapping[str, Any
     lines = [
         "# CAD Output Report Benchmark",
         "",
-        "MedGemma writes a five-section report for the *actual* output of the trained "
+        "MedGemma writes a four-section report for the *actual* output of the trained "
         "classifier. Each case comes from a real forward pass over the held-out test "
         "split; nothing in this benchmark is scored against a human-written reference.",
         "",
@@ -516,6 +545,26 @@ def render_report(results: Mapping[str, Any], records: Sequence[Mapping[str, Any
             _percent(acceptance["first_attempt_acceptance_rate"]),
         ),
         "| Retry recovered | {} | — |".format(acceptance["retry_recovered"]),
+        "",
+        "## What This Acceptance Rate Measures",
+        "",
+        results["scope"],
+        "",
+        "The count above covers the model's own report only. {} of {} cases ended in the "
+        "deterministic fallback after the model report was rejected; that renderer is "
+        "checked against every case in this sample by the test suite, so what a user "
+        "sees is always a passing report, while the figure above still records the "
+        "model failure.".format(
+            diagnostics["cases_using_deterministic_fallback"], acceptance["cases"]
+        ),
+        "",
+        "## Sampling Method",
+        "",
+        results["sampling"],
+        "",
+        "## Tuning Scope",
+        "",
+        results["tuning_scope"],
         "",
         "## Acceptance By CAD Output Bucket",
         "",

@@ -6,6 +6,12 @@ import time
 from decimal import Decimal
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from src.clinical_guidance import (
+    REFERENCES,
+    build_next_steps_plan,
+    render_next_steps_plan,
+    runner_up_class,
+)
 from src.llm_evaluator import (
     GENERATION_OPTIONS,
     OLLAMA_BASE_URL,
@@ -26,7 +32,7 @@ from src.medgemma_prompt import MEDGEMMA_PROMPT_VERSION, MEDGEMMA_SYSTEM_PROMPT
 
 
 BRIEF_PROMPT_VERSION = MEDGEMMA_PROMPT_VERSION
-BRIEF_VALIDATION_VERSION = "cad-output-report-validation-v3"
+BRIEF_VALIDATION_VERSION = "cad-output-report-validation-v9"
 BRIEF_RETRY_LIMIT = 1
 BRIEF_GENERATION_OPTIONS = {
     "temperature": GENERATION_OPTIONS["temperature"],
@@ -36,15 +42,23 @@ BRIEF_GENERATION_OPTIONS = {
 }
 BRIEF_THINK = False
 _REPORT_USER_INSTRUCTION = (
-    "Generate an original, natural-language five-section report describing the "
+    "Generate an original, natural-language four-section report describing the "
     "CAD JSON below. It is the classifier's own output and is authoritative for "
     "all scores, rankings, gaps, `score_separation`, uncertainty flags, and "
     "inconsistencies. Keep all scores as exact decimals (no percentages), use "
     "only supplied gaps, avoid probability/likelihood/confidence wording outside "
     "the Limitations disclaimer, and report active uncertainty or label-score "
-    "conflicts only when indicated. No image is provided to you. Answer with "
-    "prose under the five headings only: do not echo, quote, or reformat this "
-    "JSON, and do not return JSON or YAML."
+    "conflicts only when indicated. In Next Steps, propose the next steps "
+    "yourself from standard ophthalmic practice for the predicted class and for "
+    "`runner_up_class` when the scores compete; no prepared recommendation list "
+    "is supplied. Name `runner_up_class` in the differential whenever "
+    "`score_separation` is close or moderate, or a label-score inconsistency is "
+    "detected, and cite `reference_sources` so the suggestions stay traceable. "
+    "Never recommend treatment, medication, surgery, eye drops, or "
+    "dosages, never write the word \"patient\", never assert a diagnosis, and do "
+    "not restate scores, gaps, or rankings there. No image is provided to you. "
+    "Answer with prose under the four headings only: do not echo, quote, or "
+    "reformat this JSON, and do not return JSON or YAML."
 )
 
 # ---------------------------------------------------------------------------
@@ -72,6 +86,58 @@ _WORDING_ONLY_FLAGS = frozenset(
         "prohibited_score_description:calibrated_probabilities",
     }
 )
+# Flags whose names alone are too opaque for a retry prompt get a short,
+# actionable instruction appended to the retry feedback.
+_RETRY_FLAG_HINTS = {
+    "repetitive_wording": (
+        "write each section with its own wording, and write Differential Considerations "
+        "as new clinical content instead of repeating the Score Interpretation sentences"
+    ),
+    "unsupported_near_even_claim": (
+        "do not call the distribution near-even unless near_even_distribution is true; "
+        "close refers only to the top two scores"
+    ),
+    "unsupported_moderate_separation_claim": (
+        "do not describe the leading scores as moderately separated when "
+        "score_separation is close; call them close and uncertain instead"
+    ),
+    "unsupported_clear_separation_claim": (
+        "do not describe the leading scores as clearly separated when "
+        "score_separation is close; call them close and uncertain instead"
+    ),
+    "next_steps_differential_missing": (
+        "inside Differential Considerations, write the runner-up class name from "
+        "runner_up_class exactly as supplied, never as a phrase such as 'the "
+        "competing class'"
+    ),
+    "next_steps_assessment_missing": (
+        "name the examinations and investigations a clinician would consider "
+        "for the predicted class in Recommended Clinical Assessment"
+    ),
+    "next_steps_reference_missing": (
+        "list the sources in reference_sources under References"
+    ),
+    "unsupported_claim:treatment_advice": (
+        "remove every treatment, medication, surgery, eye-drop, or dosage "
+        "recommendation and describe only examinations, investigations, and "
+        "follow-up"
+    ),
+    "unsupported_claim:patient_specific_claim": (
+        "rewrite without the word 'patient' and without any patient detail"
+    ),
+    "unsupported_claim:invented_clinical_finding": (
+        "describe what should be examined instead of stating what is visible"
+    ),
+    "prohibited_score_description:likelihood": (
+        "replace likely, unlikely, and likelihood with neutral score wording"
+    ),
+    "prohibited_score_description:probability": (
+        "replace probability wording with neutral score wording"
+    ),
+    "prohibited_score_description:confidence": (
+        "replace confidence wording with neutral score wording"
+    ),
+}
 # Factual and safety flags represent hallucinations, incorrect numerical/class
 # claims, or unsupported contradictions.  These must always rank as more severe
 # than structural/informational omissions or wording-only issues.
@@ -91,6 +157,7 @@ _SAFETY_OR_FACTUAL_FLAGS = frozenset(
         "unsupported_near_even_claim",
         "unsupported_label_score_conflict",
         "unsupported_uncertainty_flag_claim",
+        "uncertainty_context_missing",
     }
 )
 
@@ -129,21 +196,19 @@ def _strip_leading_thought_trace(raw_text: str) -> Tuple[str, str, bool]:
     if not headings:
         return raw_text, raw_text, False
 
-    # Look for a CAD Result heading that begins a complete 5-section report
-    # (or at least is followed by Score Interpretation, Findings, Impression,
-    # Limitations in order).
+    # Look for a CAD Result heading that begins a complete four-section report
+    # (or at least is followed by the remaining sections in order).
     expected_sections = (
         "CAD Result",
         "Score Interpretation",
-        "Findings",
-        "Impression",
         "Limitations",
+        "Next Steps",
     )
     candidate_start: Optional[int] = None
     for index, match in enumerate(headings):
         if match.group(1) != "CAD Result":
             continue
-        following = tuple(h.group(1) for h in headings[index : index + 5])
+        following = tuple(h.group(1) for h in headings[index : index + 4])
         if following == expected_sections:
             candidate_start = match.start()
 
@@ -227,20 +292,28 @@ def _select_best_attempt(
 def validate_brief_explanation(
     text: str, factual_summary: Mapping[str, Any]
 ) -> Dict[str, Any]:
-    """Validate a five-section report while allowing independently phrased prose."""
+    """Validate a four-section report while allowing independently phrased prose."""
     return validate_report_response(text, factual_summary)
 
 
+# The deterministic fallback renders Next Steps from the grounded clinical
+# knowledge base in :mod:`src.clinical_guidance`; the MedGemma path instead
+# proposes its own suggestions and receives only the citable references and the
+# modality limitation as facts, so the two paths may differ in content.
 def render_brief_fallback(factual_summary: Mapping[str, Any]) -> str:
     """Render a deterministic report that is explicitly not model-generated."""
     ranked_scores = ", ".join(
         f"{item['class']} ({_format_report_number(item['score'])})"
         for item in factual_summary["ranking"]
     )
-    separation = (
-        "The leading scores are close"
-        if factual_summary["close_scores"]
-        else "The leading scores are clearly separated"
+    # Match the authoritative separation label so a moderate result is never
+    # described as clearly separated inside the same report.
+    separation = {
+        "close": "The leading scores are close and the result is therefore uncertain",
+        "moderate": "The leading scores show moderate separation",
+    }.get(
+        factual_summary["score_separation"],
+        "The leading scores are clearly separated",
     )
     gap = _format_report_number(factual_summary["top_two_score_gap"])
     context = (
@@ -260,9 +333,13 @@ def render_brief_fallback(factual_summary: Mapping[str, Any]) -> str:
         [
             f"**CAD Result:** The classifier-generated predicted class is {predicted_class}.",
             f"**Score Interpretation:** Scores rank {ranked_scores}. {separation}, with a top-two score gap of {gap}.{context}{consistency}",
-            "**Findings:** The structured output reports a predicted class and classifier scores only; it does not provide retinal findings or other anatomical observations.",
-            f"**Impression:** The algorithm-generated classification result is {predicted_class}; it is not a confirmed clinical diagnosis.",
-            "**Limitations:** Scores are uncalibrated softmax outputs, not calibrated probabilities. No image was inspected, so no image findings or medical diagnosis can be established.",
+            "**Limitations:** This report is based on the CAD system's "
+            "classification results. MedGemma does not independently examine the "
+            "retinal image or verify the classification. The scores represent the "
+            "model's output and should not be interpreted as confirmed "
+            "probabilities. The result is not a confirmed medical diagnosis and "
+            "should be reviewed by a qualified eye-care professional.",
+            render_next_steps_plan(build_next_steps_plan(factual_summary)),
         ]
     )
 
@@ -298,7 +375,7 @@ def _structured_user_message(
     if retry_feedback:
         message += (
             "\n\nYour previous draft did not pass validation. Revise it as an "
-            "original report, retaining the supplied facts and all five sections. "
+            "original report, retaining the supplied facts and all four sections. "
             "Address these specific validation checks: "
             + "; ".join(retry_feedback)
             + ". Do not copy a fixed template or add unsupported details.\n\n"
@@ -335,7 +412,15 @@ def _retry_feedback(validation: Mapping[str, Any]) -> List[str]:
         # Skip categories whose flags are exclusively wording-only.
         if all(flag in _WORDING_ONLY_FLAGS for flag in reasons):
             continue
-        feedback.append(f"{category}: {', '.join(reasons)}")
+        entry = f"{category}: {', '.join(reasons)}"
+        hints = [
+            hint
+            for flag, hint in _RETRY_FLAG_HINTS.items()
+            if flag in reasons
+        ]
+        if hints:
+            entry += " (" + "; ".join(hints) + ")"
+        feedback.append(entry)
     return feedback
 
 
@@ -369,6 +454,23 @@ def generate_brief_explanation(
             "statement": factual_summary["label_score_statement"],
         },
         "classifier_limitations": factual_summary["limitations"],
+        # The class that came closest to the predicted one, so the report can
+        # describe the competing possibility without recomputing the ranking.
+        "runner_up_class": runner_up_class(factual_summary),
+        # Citable sources only.  The prepared examination list is deliberately
+        # withheld: supplied in full, the model reproduces it verbatim instead of
+        # proposing its own next steps.  It still drives the fallback report.
+        "reference_sources": list(
+            REFERENCES.get(
+                factual_summary["predicted_class"], REFERENCES["normal"]
+            )
+        ),
+        # The condition-specific modality limitation is supplied as a fact: it is
+        # knowledge about the imaging, not a recommendation, and without it the
+        # model simply restates the generic Limitations section.
+        "modality_limitation": build_next_steps_plan(factual_summary)[
+            "clinical_limitation"
+        ],
     }
     if factual_summary["supplied_uncertainty_flag"] is not None:
         structured_output["uncertainty_flags"][
