@@ -1,0 +1,125 @@
+{
+  "benchmark_version": "cad-output-benchmark-v2",
+  "prompt_version": "medgemma-cad-report-v27",
+  "validation_version": "cad-output-report-validation-v10",
+  "generation_options": {
+    "temperature": 0.2,
+    "seed": 42,
+    "num_ctx": 8192,
+    "num_predict": 2048,
+    "frequency_penalty": 0.4
+  },
+  "think": false,
+  "score_decimals": 3,
+  "model": "medgemma1.5:4b",
+  "model_digest": "433252621ab154668b5d8be6aff6c1b771bacba045e46e6193da8d6ad1630f2c",
+  "generated_at": "2026-12-13T16:18:16.328825+00:00",
+  "acceptance": {
+    "cases": 63,
+    "accepted": 52,
+    "rejected": 11,
+    "acceptance_rate": 0.8254,
+    "rejection_rate": 0.1746,
+    "first_attempt_accepted": 50,
+    "first_attempt_acceptance_rate": 0.7937,
+    "retry_attempted": 13,
+    "retry_recovered": 2
+  },
+  "classifier_context": {
+    "cases_where_prediction_matches_true_label": 39,
+    "classifier_agreement_rate": 0.619,
+    "note": "Agreement is reported for context only.  Report quality is judged on fidelity to the emitted classifier output, including cases where the classifier itself is wrong."
+  },
+  "failure_flags": {
+    "repetitive_wording": 5,
+    "unsupported_claim:patient_specific_claim": 4,
+    "unsupported_claim:invented_clinical_finding": 2,
+    "next_steps_reference_missing": 1
+  },
+  "failure_categories": {
+    "unsupported_clinical_or_anatomical_claims": 6,
+    "report_structure_and_formatting": 5
+  },
+  "buckets": [
+    {
+      "predicted_class": "cataract",
+      "separation": "close",
+      "cases": 5,
+      "accepted": 2,
+      "acceptance_rate": 0.4
+    },
+    {
+      "predicted_class": "cataract",
+      "separation": "moderate",
+      "cases": 6,
+      "accepted": 4,
+      "acceptance_rate": 0.6667
+    },
+    {
+      "predicted_class": "cataract",
+      "separation": "clear",
+      "cases": 8,
+      "accepted": 5,
+      "acceptance_rate": 0.625
+    },
+    {
+      "predicted_class": "glaucoma",
+      "separation": "close",
+      "cases": 8,
+      "accepted": 8,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "glaucoma",
+      "separation": "moderate",
+      "cases": 8,
+      "accepted": 7,
+      "acceptance_rate": 0.875
+    },
+    {
+      "predicted_class": "glaucoma",
+      "separation": "clear",
+      "cases": 8,
+      "accepted": 8,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "normal",
+      "separation": "close",
+      "cases": 4,
+      "accepted": 4,
+      "acceptance_rate": 1.0
+    },
+    {
+      "predicted_class": "normal",
+      "separation": "moderate",
+      "cases": 8,
+      "accepted": 7,
+      "acceptance_rate": 0.875
+    },
+    {
+      "predicted_class": "normal",
+      "separation": "clear",
+      "cases": 8,
+      "accepted": 7,
+      "acceptance_rate": 0.875
+    }
+  ],
+  "diagnostics": {
+    "cases_with_truncated_generation": 4,
+    "cases_with_stripped_thought_trace": 1,
+    "cases_using_deterministic_fallback": 11,
+    "mean_response_seconds": 18.296,
+    "median_response_seconds": 12.615
+  },
+  "criterion": "A case is accepted only when the deterministic validator reports zero flags. Scores, ranking, gaps, and separation language must match the CAD output exactly; close scores must also be described as uncertain; the four sections must appear in order; and the report must carry the calibration, image, and diagnostic limitations. No human-written answer key and no text-similarity metric is involved.",
+  "scope": "Every figure below is deterministic validator acceptance (conformance), not clinical accuracy and not overall report quality. The validator checks report structure, numerical fidelity to the CAD output, required separation and uncertainty wording, and a closed set of unsupported-claim patterns. It does not judge relevance, clarity, completeness, or clinical usefulness, so an accepted report can still be thin or unhelpful, and a rejected report can still be sound.",
+  "sampling": "Cases are not a random sample of the held-out split. The predictions of that split are partitioned into nine buckets (three predicted classes by three score-separation bands: close, moderate, clear), and up to eight cases are drawn per bucket with a fixed seed of 42. Buckets holding eight cases or fewer are used in full, so those buckets are a census rather than a sample. Most held-out predictions are clearly separated, so close and moderate cases are strongly over-represented compared with their natural frequency: this is a stratified stress sample of the hard cases, not a population estimate.",
+  "tuning_scope": "The prompt and the validator were developed and tuned on this same sample: the uncertainty requirement, the sentence-bounded gap parsing, and the unsupported-claim patterns were added in response to failures observed in these cases. No held-out prompt-development split exists, so the acceptance rate is an upper bound measured on the tuning sample, not an unbiased estimate of behaviour on unseen data.",
+  "limitations": [
+    "Cases are drawn from the held-out test split of the training archive, not from a clinical cohort.",
+    "The classifier emits no uncertainty flag and its argmax always equals the predicted label, so the uncertainty-flag and label-score-conflict branches are covered by unit tests rather than by this benchmark.",
+    "Acceptance measures faithfulness to the supplied CAD output, not the clinical correctness of the classifier.",
+    "The validator matches patterns from a closed list: clinically wrong statements that use unfamiliar wording can still pass, so acceptance is not evidence of medical correctness."
+  ]
+}
