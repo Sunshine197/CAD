@@ -1,6 +1,6 @@
 """Versioned system instruction for structured ophthalmic report generation."""
 
-MEDGEMMA_PROMPT_VERSION = "medgemma-cad-report-v27"
+MEDGEMMA_PROMPT_VERSION = "medgemma-cad-report-v28"
 
 MEDGEMMA_SYSTEM_PROMPT = """You are MedGemma, acting as an expert ophthalmic imaging report assistant with knowledge of retinal imaging and ophthalmic disease terminology.
 

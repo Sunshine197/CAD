@@ -530,12 +530,22 @@ class BriefExplanationTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["attempt_count"], 2)
         retry_user_message = request.call_args.args[2]["messages"][1]["content"]
         self.assertIn("unsupported_clinical_or_anatomical_claims", retry_user_message)
-        self.assertIn("Previous draft:", retry_user_message)
+        # The rejected draft is withheld: echoing it back makes the retry
+        # reproduce the same output, so the second attempt must start fresh.
+        self.assertNotIn("Previous draft:", retry_user_message)
+        self.assertNotIn("shows retinal hemorrhages", retry_user_message)
         retry_structured_input = json.loads(
-            retry_user_message.split("\n\n", 1)[1].split(
-                "\n\nYour previous draft", 1
-            )[0]
+            retry_user_message.split("Corrections for this attempt: ", 1)[1]
+            .split("\n\n", 1)[1]
+            .split("\n\nWrite the report now", 1)[0]
         )
+        # The corrections must precede the facts; leaving instruction text
+        # between the JSON and the anchor drove the retry into a planning loop.
+        self.assertLess(
+            retry_user_message.index("Corrections for this attempt: "),
+            retry_user_message.index('"predicted_class"'),
+        )
+        self.assertTrue(retry_user_message.endswith("the JSON."))
         self.assertEqual(retry_structured_input["predicted_class"], "glaucoma")
 
     def test_repetitive_wording_retry_hint_names_the_repeating_sub_sections(self):
@@ -1222,7 +1232,7 @@ class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
         self.assertEqual(parsed["top_two_score_gap"], 0.4)
 
     def test_prompt_version_and_instructions_are_pinned(self):
-        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-cad-report-v27")
+        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-cad-report-v28")
         self.assertEqual(
             BRIEF_VALIDATION_VERSION, "cad-output-report-validation-v10"
         )

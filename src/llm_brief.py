@@ -38,10 +38,10 @@ BRIEF_GENERATION_OPTIONS = {
     "temperature": GENERATION_OPTIONS["temperature"],
     "seed": GENERATION_OPTIONS["seed"],
     # The model does not define a context window, so Ollama applies its 4096
-    # default.  The report prompt alone evaluates to ~3400 tokens and a retry also
-    # re-sends the previous draft, which left the retry a few hundred tokens and
-    # truncated it before the References sub-section.  The model supports 128k
-    # tokens, so the window is widened instead of shrinking the output budget.
+    # default.  The report prompt alone evaluates to ~3400 tokens, which left a
+    # retry a few hundred tokens and truncated it before the References
+    # sub-section.  The model supports 128k tokens, so the window is widened
+    # instead of shrinking the output budget.
     "num_ctx": 8192,
     "num_predict": 2048,
     "frequency_penalty": GENERATION_OPTIONS["frequency_penalty"],
@@ -382,11 +382,21 @@ def _decimal_for_prompt(value: Any) -> Any:
 def _structured_user_message(
     structured_output: Mapping[str, Any],
     retry_feedback: Optional[Sequence[str]] = None,
-    previous_response: Optional[str] = None,
 ) -> str:
-    message = (
-        _REPORT_USER_INSTRUCTION
-        + "\n\n"
+    message = _REPORT_USER_INSTRUCTION
+    if retry_feedback:
+        # Corrections come before the facts and the rejected draft is withheld
+        # entirely.  A retry that echoes the draft, or that ends on instruction
+        # text just before the anchor, reproduced the first attempt verbatim or
+        # fell into a planning loop that exhausted num_predict; this order
+        # produced a clean independent report for every retried case.
+        message += (
+            "\n\nCorrections for this attempt: "
+            + "; ".join(retry_feedback)
+            + "."
+        )
+    message += (
+        "\n\n"
         + json.dumps(
             structured_output,
             ensure_ascii=False,
@@ -394,16 +404,6 @@ def _structured_user_message(
             allow_nan=False,
         )
     )
-    if retry_feedback:
-        message += (
-            "\n\nYour previous draft did not pass validation. Revise it as an "
-            "original report, retaining the supplied facts and all four sections. "
-            "Address these specific validation checks: "
-            + "; ".join(retry_feedback)
-            + ". Do not copy a fixed template or add unsupported details.\n\n"
-            "Previous draft:\n"
-            + str(previous_response)
-        )
     return message + "\n\n" + _REPORT_ANCHOR
 
 
@@ -536,20 +536,6 @@ def generate_brief_explanation(
             if attempts
             else None
         )
-        # For the retry prompt, use the cleaned text (thought traces removed)
-        # so we do not echo planning content back into the next generation.
-        # A truncated draft is withheld: feeding a generation that exhausted
-        # num_predict back to the model reproduces the same degenerate loop.
-        previous_response_text = (
-            None
-            if attempts and attempts[-1].get("done_reason") == "length"
-            else (
-                attempts[-1].get("cleaned_response_text")
-                or attempts[-1]["response_text"]
-                if attempts
-                else None
-            )
-        )
         payload = {
             "model": model,
             "stream": False,
@@ -560,9 +546,7 @@ def generate_brief_explanation(
                 {
                     "role": "user",
                     "content": _structured_user_message(
-                        structured_output,
-                        retry_feedback,
-                        previous_response_text,
+                        structured_output, retry_feedback
                     ),
                 },
             ],
