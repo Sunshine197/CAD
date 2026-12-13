@@ -3,7 +3,7 @@
 import re
 import unicodedata
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from src.clinical_guidance import (
     ASSESSMENT_TERMS,
@@ -27,6 +27,12 @@ CLOSE_SCORE_MARGIN_THRESHOLD = 0.10
 MODERATE_SCORE_MARGIN_THRESHOLD = 0.30
 NEAR_EVEN_RANGE_THRESHOLD = 0.07
 _NUMBER_PATTERN = re.compile(r"(?<![\w.])(?:0|[1-9]\d*)(?:\.\d+)?(?![\w.])")
+# Standard perimetry grid codes are test identifiers, not measurements, so they
+# are removed before numeric fidelity is checked; otherwise "Humphrey 10-2"
+# reads as the invented values 10 and 2.
+_VISUAL_FIELD_GRID = re.compile(
+    r"(?<![\w.])(?:10|24|30|60)-[24](?![\w.])", re.IGNORECASE
+)
 _SCORE_TOKEN = r"(?:0|1)(?:\.\d+)?"
 _CLASS_TOKEN = r"(?:cataract|glaucoma|normal)"
 _CLASS_LIST = (
@@ -316,6 +322,26 @@ _NEGATION_AT_END = re.compile(
     r"\b(?:not|no|never|cannot|can't|do\s+not|don't|does\s+not|doesn't|isn't|aren't|without|"
     r"exclude|excluding|rather\s+than)\b"
     r"(?:\s+[\w'-]+){0,5}\s*$"
+)
+# An examination-purpose cue sitting immediately before a finding names what the
+# examination looks for.  Up to three modifiers may sit between the cue and the
+# finding, so both "for optic nerve cupping" and "for macular edema" qualify.
+_EXAMINATION_TARGET_MARKER = re.compile(
+    r"\b(?:for|to\s+(?:assess|evaluate|look|check|screen|detect|identify|"
+    r"investigate|confirm|exclude|test))\b"
+    r"(?:\s+for)?"
+    r"(?:\s+(?:the|any|possible|potential|evidence\s+of|signs?\s+of|"
+    r"suspicion\s+of))?"
+    r"(?:\s+[\w'-]+){0,3}\s*$"
+)
+# Vocabulary that marks the surrounding clause as being about an examination or
+# an assessment rather than about an observed finding.
+_EXAMINATION_CONTEXT = re.compile(
+    r"\b(?:examinations?|testing|tests?|assess\w*|evaluat\w*|investigat\w*|"
+    r"screen\w*|check\w*|look\s+for|imaging|ophthalmoscop\w*|funduscop\w*|"
+    r"biomicroscop\w*|gonioscop\w*|tonometr\w*|perimetr\w*|"
+    r"optical\s+coherence\s+tomography|oct|visual\s+field)\b",
+    re.IGNORECASE,
 )
 _UNSUPPORTED_CLAIMS = {
     "image_inspection_claim": re.compile(
@@ -718,11 +744,14 @@ def validate_report_response(
             break
     expected_numbers = set(expected_scores.values()) | available_gaps
     report_body = _REPORT_HEADING.sub(lambda match: match.group(2), text)
+    # Grid codes are test identifiers rather than measurements, so they are
+    # masked before every number in the body is compared with the scores.
+    numeric_body = _VISUAL_FIELD_GRID.sub(
+        " ", unicodedata.normalize("NFKC", report_body)
+    )
     actual_numbers = {
         Decimal(match.group(0))
-        for match in _NUMBER_PATTERN.finditer(
-            unicodedata.normalize("NFKC", report_body)
-        )
+        for match in _NUMBER_PATTERN.finditer(numeric_body)
     }
     if not actual_numbers.issubset(expected_numbers):
         flags.append("unexpected_numeric_value")
@@ -858,7 +887,11 @@ def validate_report_response(
     unsupported_claims = [
         name
         for name, pattern in _UNSUPPORTED_CLAIMS.items()
-        if _positive_match(normalized, pattern)
+        if _has_unexempted_match(
+            normalized,
+            pattern,
+            _is_examination_target if name == "invented_clinical_finding" else None,
+        )
     ]
     guidance_text = normalized
     if next_steps_span is not None:
@@ -906,10 +939,38 @@ def _section_span(
 
 
 def _positive_match(text: str, pattern: re.Pattern) -> bool:
+    return _has_unexempted_match(text, pattern)
+
+
+def _has_unexempted_match(
+    text: str,
+    pattern: re.Pattern,
+    exempt: Optional[Callable[[str, int], bool]] = None,
+) -> bool:
+    """Return True when a match survives negation and any supplied exemption."""
     for match in pattern.finditer(text):
-        if not _is_negated(text, match.start()):
-            return True
+        if _is_negated(text, match.start()):
+            continue
+        if exempt is not None and exempt(text, match.start()):
+            continue
+        return True
     return False
+
+
+def _is_examination_target(text: str, start: int) -> bool:
+    """Return True when a finding is named as what an examination would assess.
+
+    "fundus examination for optic nerve cupping" describes an examination
+    target, not an observation, whereas "the fundus shows optic nerve cupping"
+    asserts a finding.  Both signals must be present in the same clause: an
+    examination or assessment cue, and a purpose marker immediately before the
+    finding.  Neither alone is enough, so a sentence that merely mentions an
+    examination does not become exempt.
+    """
+    clause = re.split(r"[.!?;:\n]", text[max(0, start - 130) : start])[-1]
+    if not _EXAMINATION_TARGET_MARKER.search(clause):
+        return False
+    return bool(_EXAMINATION_CONTEXT.search(clause))
 
 
 def _is_negated(text: str, start: int) -> bool:

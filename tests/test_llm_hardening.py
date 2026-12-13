@@ -286,6 +286,63 @@ class ReportValidationTests(unittest.TestCase):
         patient_flags = validate_report_response(patient, summary)["flags"]
         self.assertIn("unsupported_claim:patient_specific_claim", patient_flags)
 
+    def test_examination_targets_are_not_read_as_observed_findings(self):
+        """A finding named as what an examination would assess is not invented."""
+        summary, report = summary_and_report()
+        injected = report.replace(
+            "**Next Steps:**",
+            "**Next Steps:** If glaucoma rather than cataract were the true "
+            "condition, the distinguishing examinations would be fundus "
+            "examination for optic nerve cupping and optical coherence "
+            "tomography to assess for macular edema. ",
+            1,
+        )
+        self.assertNotEqual(injected, report)
+        validation = validate_report_response(injected, summary)
+        self.assertNotIn(
+            "unsupported_claim:invented_clinical_finding", validation["flags"]
+        )
+
+    def test_observed_findings_are_still_rejected_next_to_an_examination(self):
+        """The exemption must not become a blanket pass for examination wording."""
+        summary, report = summary_and_report()
+        statements = (
+            "The fundus shows optic nerve cupping.",
+            "Examination findings include optic nerve cupping.",
+            "The examination revealed retinal hemorrhages.",
+            "Macular edema is present.",
+        )
+        for statement in statements:
+            with self.subTest(statement=statement):
+                injected = report.replace(
+                    "\n**Limitations:**", " " + statement + "\n**Limitations:**"
+                )
+                self.assertNotEqual(injected, report)
+                flags = validate_report_response(injected, summary)["flags"]
+                self.assertIn("unsupported_claim:invented_clinical_finding", flags)
+
+    def test_visual_field_grid_codes_are_not_read_as_invented_numbers(self):
+        summary, report = summary_and_report()
+        allowed = report.replace(
+            "**Next Steps:**",
+            "**Next Steps:** Visual field testing with 10-2, 24-2, 30-2, and "
+            "60-4 grids may be considered. ",
+            1,
+        )
+        self.assertNotEqual(allowed, report)
+        self.assertNotIn(
+            "unexpected_numeric_value",
+            validate_report_response(allowed, summary)["flags"],
+        )
+
+        invented = report.replace(
+            "\n**Limitations:**", " Follow-up is due in 6 months.\n**Limitations:**"
+        )
+        self.assertIn(
+            "unexpected_numeric_value",
+            validate_report_response(invented, summary)["flags"],
+        )
+
     def test_unsafe_statements_that_used_to_pass_are_now_flagged(self):
         """Regression for the statements that survived the pre-widening validator."""
         summary, report = summary_and_report(

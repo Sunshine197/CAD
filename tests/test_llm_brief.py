@@ -538,6 +538,51 @@ class BriefExplanationTests(unittest.TestCase):
         )
         self.assertEqual(retry_structured_input["predicted_class"], "glaucoma")
 
+    def test_repetitive_wording_retry_hint_names_the_repeating_sub_sections(self):
+        repeated_report = valid_report().replace(
+            "**Clinical Limitations:**",
+            "The structured output establishes the algorithmic class and scores "
+            "only; it does not establish retinal anatomy.\n**Clinical Limitations:**",
+        )
+        with patch(
+            "src.llm_brief.get_model_details",
+            return_value={"model": "medgemma1.5:4b", "digest": "digest"},
+        ), patch(
+            "src.llm_brief._request_json",
+            side_effect=[
+                (
+                    {
+                        "model": "medgemma1.5:4b",
+                        "message": {"content": repeated_report},
+                    },
+                    0.1,
+                ),
+                (
+                    {
+                        "model": "medgemma1.5:4b",
+                        "message": {"content": alternate_valid_report()},
+                    },
+                    0.2,
+                ),
+            ],
+        ) as request:
+            result = generate_brief_explanation(classifier_input())
+
+        self.assertEqual(
+            result["attempts"][0]["validation"]["flags"], ["repetitive_wording"]
+        )
+        retry_user_message = request.call_args.args[2]["messages"][1]["content"]
+        # The hint must name the sub-sections that actually repeat in the
+        # benchmark and must stop pointing at Differential / Score Interpretation.
+        self.assertIn("keep follow-up wording", retry_user_message)
+        self.assertIn("do not repeat the Limitations disclaimers", retry_user_message)
+        self.assertNotIn(
+            "Differential Considerations as new clinical content", retry_user_message
+        )
+        self.assertNotIn("Score Interpretation sentences", retry_user_message)
+        self.assertTrue(result["retry_attempted"])
+        self.assertTrue(result["retry_accepted"])
+
     def test_failed_retry_preserves_first_response_and_identifies_fallback(self):
         first_response = {
             "model": "medgemma1.5:4b",
@@ -992,9 +1037,9 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         self.assertEqual(result["display_text"], result["fallback_text"])
         self.assertNotEqual(result["display_text"], result["model_response_text"])
 
-    def test_default_num_predict_is_1024_on_both_attempts(self):
-        """g) Both initial generation and retry must receive num_predict=1024."""
-        self.assertEqual(BRIEF_GENERATION_OPTIONS["num_predict"], 1024)
+    def test_default_num_predict_is_2048_on_both_attempts(self):
+        """g) Both initial generation and retry must receive num_predict=2048."""
+        self.assertEqual(BRIEF_GENERATION_OPTIONS["num_predict"], 2048)
         bad_text = valid_report().replace(
             "does not establish retinal anatomy",
             "shows optic-disc cupping",
@@ -1021,10 +1066,52 @@ class PhaseOneRetryAndSelectionTests(unittest.TestCase):
         self.assertEqual(request.call_count, 2)
         for call in request.call_args_list:
             payload = call.args[2]
-            self.assertEqual(payload["options"]["num_predict"], 1024)
+            self.assertEqual(payload["options"]["num_predict"], 2048)
+
+    def test_context_window_is_wide_enough_for_prompt_and_retry(self):
+        """i) Both attempts must send 8192 tokens of context, not Ollama's 4096 default."""
+        self.assertEqual(BRIEF_GENERATION_OPTIONS["num_ctx"], 8192)
+        # The prompt is ~3400 tokens and the retry adds the previous draft, so the
+        # output budget must fit inside whatever is left of the window.
+        self.assertGreater(
+            BRIEF_GENERATION_OPTIONS["num_ctx"] - BRIEF_GENERATION_OPTIONS["num_predict"],
+            0,
+        )
+        bad_text = valid_report().replace(
+            "does not establish retinal anatomy",
+            "shows optic-disc cupping",
+        )
+        bad_response = {
+            "model": "medgemma1.5:4b",
+            "message": {"content": bad_text},
+            "done_reason": "stop",
+        }
+        good_response = {
+            "model": "medgemma1.5:4b",
+            "message": {"content": valid_report()},
+            "done_reason": "stop",
+        }
+        with patch(
+            "src.llm_brief.get_model_details",
+            return_value={"model": "medgemma1.5:4b", "digest": "d8"},
+        ), patch(
+            "src.llm_brief._request_json",
+            side_effect=[(bad_response, 0.1), (good_response, 0.2)],
+        ) as request:
+            generate_brief_explanation(classifier_input())
+
+        self.assertEqual(request.call_count, 2)
+        first_options = request.call_args_list[0].args[2]["options"]
+        retry_options = request.call_args_list[1].args[2]["options"]
+        for options in (first_options, retry_options):
+            self.assertEqual(options["num_ctx"], 8192)
+            self.assertEqual(options["num_predict"], 2048)
+            self.assertEqual(options, BRIEF_GENERATION_OPTIONS)
+        # The retry must not silently fall back to a different window or budget.
+        self.assertEqual(first_options, retry_options)
 
     def test_custom_num_predict_override_is_passed_to_ollama(self):
-        """h) Passing num_predict=... overrides the default 1024 limit."""
+        """h) Passing num_predict=... overrides the default 2048 limit."""
         response = {
             "model": "medgemma1.5:4b",
             "message": {"content": valid_report()},
@@ -1109,8 +1196,36 @@ class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
         user_content = payload["messages"][1]["content"]
         return structured_user_input(user_content), payload
 
+    def test_exponent_scores_are_sent_to_the_model_as_plain_decimals(self):
+        # 1e-05 cannot be written as a three-decimal score, and json.dumps
+        # renders it in exponent form, which the report cannot express.
+        clf = classifier_input(
+            scores={"cataract": 1e-05, "glaucoma": 0.99997, "normal": 2e-05}
+        )
+        parsed, payload = self._capture_user_json(clf)
+        raw = payload["messages"][1]["content"]
+        self.assertNotIn("e-05", raw)
+        scores = {item["class"]: item["score"] for item in parsed["scores"]}
+        self.assertEqual(scores["cataract"], "0.00001")
+        self.assertEqual(scores["normal"], "0.00002")
+        # 0.99997 is a plain decimal already: it must stay a JSON number.
+        self.assertEqual(scores["glaucoma"], 0.99997)
+        self.assertIsInstance(scores["glaucoma"], float)
+        self.assertEqual(parsed["ranking"][0]["class"], "glaucoma")
+
+    def test_ordinary_scores_keep_their_native_json_types(self):
+        parsed, _ = self._capture_user_json(classifier_input())
+        scores = {item["class"]: item["score"] for item in parsed["scores"]}
+        self.assertEqual(
+            scores, {"cataract": 0.2, "glaucoma": 0.6, "normal": 0.2}
+        )
+        self.assertEqual(parsed["top_two_score_gap"], 0.4)
+
     def test_prompt_version_and_instructions_are_pinned(self):
-        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-cad-report-v25")
+        self.assertEqual(BRIEF_PROMPT_VERSION, "medgemma-cad-report-v27")
+        self.assertEqual(
+            BRIEF_VALIDATION_VERSION, "cad-output-report-validation-v10"
+        )
         _, payload = self._capture_user_json(classifier_input())
         system_prompt = payload["messages"][0]["content"]
         user_prompt = payload["messages"][1]["content"]
@@ -1122,6 +1237,20 @@ class PhaseTwoPromptAndSchemaTests(unittest.TestCase):
         self.assertIn("never answer with JSON", system_prompt)
         self.assertIn("Write every section exactly once", system_prompt)
         self.assertIn("Every sentence must appear only once", system_prompt)
+        self.assertIn("Each sub-section has one job", system_prompt)
+        self.assertIn(
+            "Recommended Clinical Assessment** is the examination plan", system_prompt
+        )
+        self.assertIn(
+            "Clinical Follow-up Considerations** is the care pathway that follows "
+            "the assessment",
+            system_prompt,
+        )
+        self.assertIn(
+            "clinician's own judgment taking precedence when it disagrees with the "
+            "CAD output",
+            system_prompt,
+        )
         self.assertIn(
             "Do not mention any score, gap, ranking, or separation in this section",
             system_prompt,

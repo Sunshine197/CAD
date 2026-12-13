@@ -32,12 +32,18 @@ from src.medgemma_prompt import MEDGEMMA_PROMPT_VERSION, MEDGEMMA_SYSTEM_PROMPT
 
 
 BRIEF_PROMPT_VERSION = MEDGEMMA_PROMPT_VERSION
-BRIEF_VALIDATION_VERSION = "cad-output-report-validation-v9"
+BRIEF_VALIDATION_VERSION = "cad-output-report-validation-v10"
 BRIEF_RETRY_LIMIT = 1
 BRIEF_GENERATION_OPTIONS = {
     "temperature": GENERATION_OPTIONS["temperature"],
     "seed": GENERATION_OPTIONS["seed"],
-    "num_predict": 1024,
+    # The model does not define a context window, so Ollama applies its 4096
+    # default.  The report prompt alone evaluates to ~3400 tokens and a retry also
+    # re-sends the previous draft, which left the retry a few hundred tokens and
+    # truncated it before the References sub-section.  The model supports 128k
+    # tokens, so the window is widened instead of shrinking the output budget.
+    "num_ctx": 8192,
+    "num_predict": 2048,
     "frequency_penalty": GENERATION_OPTIONS["frequency_penalty"],
 }
 BRIEF_THINK = False
@@ -90,8 +96,11 @@ _WORDING_ONLY_FLAGS = frozenset(
 # actionable instruction appended to the retry feedback.
 _RETRY_FLAG_HINTS = {
     "repetitive_wording": (
-        "write each section with its own wording, and write Differential Considerations "
-        "as new clinical content instead of repeating the Score Interpretation sentences"
+        "do not reuse a sentence in two sub-sections: keep follow-up wording (a "
+        "confirmed finding, an inconclusive assessment, the clinician's own judgment) "
+        "only in Clinical Follow-up Considerations, keep examinations only in "
+        "Recommended Clinical Assessment, and do not repeat the Limitations "
+        "disclaimers in Clinical Limitations"
     ),
     "unsupported_near_even_claim": (
         "do not call the distribution near-even unless near_even_distribution is true; "
@@ -357,6 +366,19 @@ _REPORT_ANCHOR = (
 )
 
 
+def _decimal_for_prompt(value: Any) -> Any:
+    """Render exponent-form floats as plain decimals, leaving all else untouched.
+
+    ``json.dumps`` writes very small scores as ``1e-05``.  The report contract
+    asks for plain decimals and the validator's score patterns only read plain
+    decimals, so those values are converted; every other number keeps its
+    native JSON type, which leaves the payloads of all other cases unchanged.
+    """
+    if isinstance(value, float) and "e" in repr(value):
+        return format(Decimal(repr(value)), "f")
+    return value
+
+
 def _structured_user_message(
     structured_output: Mapping[str, Any],
     retry_feedback: Optional[Sequence[str]] = None,
@@ -439,11 +461,22 @@ def generate_brief_explanation(
     factual_summary = build_factual_summary(summary_input)
     structured_output = {
         "predicted_class": factual_summary["predicted_class"],
-        "scores": factual_summary["scores"],
-        "ranking": factual_summary["ranking"],
-        "score_gaps": factual_summary["score_gaps"],
-        "top_two_score_gap": factual_summary["top_two_score_gap"],
-        "score_range": factual_summary["score_range"],
+        "scores": [
+            {**item, "score": _decimal_for_prompt(item["score"])}
+            for item in factual_summary["scores"]
+        ],
+        "ranking": [
+            {**item, "score": _decimal_for_prompt(item["score"])}
+            for item in factual_summary["ranking"]
+        ],
+        "score_gaps": [
+            {**gap, "gap": _decimal_for_prompt(gap["gap"])}
+            for gap in factual_summary["score_gaps"]
+        ],
+        "top_two_score_gap": _decimal_for_prompt(
+            factual_summary["top_two_score_gap"]
+        ),
+        "score_range": _decimal_for_prompt(factual_summary["score_range"]),
         "score_separation": factual_summary["score_separation"],
         "uncertainty_flags": {
             "close_scores": factual_summary["close_scores"],

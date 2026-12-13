@@ -198,6 +198,79 @@ class BenchmarkRunTests(unittest.TestCase):
         self.assertEqual(first[0]["prompt_version"], BRIEF_PROMPT_VERSION)
         self.assertEqual(first[0]["validation_version"], BRIEF_VALIDATION_VERSION)
 
+    def test_records_from_an_older_validation_version_are_not_reused(self):
+        response = {
+            "model": "medgemma1.5:4b",
+            "message": {"content": VALID_REPORT},
+            "done_reason": "stop",
+            "eval_count": 120,
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            raw_path = Path(temp_dir) / "raw.jsonl"
+            with patch(
+                "src.benchmark.get_model_details",
+                return_value={"model": "medgemma1.5:4b", "digest": "digest-1"},
+            ), patch(
+                "src.llm_brief.get_model_details",
+                return_value={"model": "medgemma1.5:4b", "digest": "digest-1"},
+            ), patch(
+                "src.llm_brief._request_json", return_value=(response, 0.25)
+            ) as request:
+                benchmark.run_benchmark([ophthalmic_case()], raw_path=raw_path)
+
+                # Re-label the recorded case as if it came from the previous
+                # validation build, keeping its fingerprint untouched.
+                stale = [
+                    json.loads(line)
+                    for line in raw_path.read_text("utf-8").splitlines()
+                ]
+                self.assertEqual(len(stale), 1)
+                for record in stale:
+                    record["validation_version"] = "cad-output-report-validation-v9"
+                raw_path.write_text(
+                    "".join(json.dumps(record) + "\n" for record in stale),
+                    encoding="utf-8",
+                )
+
+                benchmark.run_benchmark([ophthalmic_case()], raw_path=raw_path)
+
+        self.assertEqual(request.call_count, 2)
+
+    def test_changed_generation_options_are_not_reused(self):
+        response = {
+            "model": "medgemma1.5:4b",
+            "message": {"content": VALID_REPORT},
+            "done_reason": "stop",
+            "eval_count": 120,
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            raw_path = Path(temp_dir) / "raw.jsonl"
+            with patch(
+                "src.benchmark.get_model_details",
+                return_value={"model": "medgemma1.5:4b", "digest": "digest-1"},
+            ), patch(
+                "src.llm_brief.get_model_details",
+                return_value={"model": "medgemma1.5:4b", "digest": "digest-1"},
+            ), patch(
+                "src.llm_brief._request_json", return_value=(response, 0.25)
+            ) as request:
+                benchmark.run_benchmark([ophthalmic_case()], raw_path=raw_path)
+
+                # Same case, model, prompt, and validation build; only the sampling
+                # configuration differs, so the cached row must not be reused.
+                with patch.dict(
+                    benchmark.BRIEF_GENERATION_OPTIONS, {"num_ctx": 4096}
+                ):
+                    benchmark.run_benchmark([ophthalmic_case()], raw_path=raw_path)
+            fingerprints = [
+                json.loads(line)["fingerprint"]
+                for line in raw_path.read_text("utf-8").splitlines()
+            ]
+
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(len(fingerprints), 2)
+        self.assertNotEqual(fingerprints[0], fingerprints[1])
+
     def test_rejected_generation_falls_back_and_records_flags(self):
         response = {
             "model": "medgemma1.5:4b",
